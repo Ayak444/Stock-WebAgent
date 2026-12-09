@@ -104,7 +104,7 @@ class AnalysisIntegrationTests(unittest.IsolatedAsyncioTestCase):
             get_stock_history=AsyncMock(return_value=bars()))
         news = Mock(return_value=[{'title': 'test'}])
         env = {'asyncio': asyncio, 'get_async_provider': AsyncMock(return_value=provider),
-            'mai_client': SimpleNamespace(enabled=True), 'audit': Mock(),
+            'mai_client': SimpleNamespace(enabled=True), 'audit': Mock(), 'AIUnavailable': AIUnavailable,
             'logger': logging.getLogger('test'), 'traceback': traceback,
             'NewsCrawler': SimpleNamespace(fetch_all=news),
             'TechnicalAnalyzer': SimpleNamespace(calculate_indicators=lambda frame: frame),

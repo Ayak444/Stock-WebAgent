@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import requests
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 
 from database import Database
 from route_gateway import AIGateway, AIUnavailable, DEFAULT_GROQ_MODEL
@@ -380,10 +381,11 @@ class AIGatewayDiagnosticsTests(unittest.TestCase):
 
 class AIClientAndSummaryDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     def environment(self):
-        gateway = SimpleNamespace(complete=Mock(return_value="safe summary"))
-        environment = main_definitions({"MaiAgentClient", "chat", "auto_news"}, {
+        gateway = SimpleNamespace(complete=Mock(return_value="safe summary"), admit_request=Mock())
+        environment = main_definitions({"MaiAgentClient", "_ai_preflight", "_ai_http_result", "chat", "auto_news"}, {
             "asyncio": asyncio, "http_requests": requests, "AIUnavailable": AIUnavailable,
             "DEFAULT_GROQ_MODEL": DEFAULT_GROQ_MODEL, "ai_gateway": gateway,
+            "JSONResponse": JSONResponse,
             "ChatRequest": object, "_extract_screener_prompt_payload": lambda _: None,
             "NewsCrawler": SimpleNamespace(fetch_all=Mock(return_value=[{
                 "title": "test news", "source": "test source",

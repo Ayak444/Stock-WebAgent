@@ -5,22 +5,89 @@ import json
 import importlib
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pandas as pd
 from fastapi.responses import JSONResponse
 
 from backtest import Backtester, SUPPORTED_BACKTEST_DAYS, _cost, _max_affordable, _signal
-from data_provider import BACKTEST_HISTORY_PLAN, BACKTEST_MAX_SOURCE_SECONDS, DataProvider, _bounded_json_get
+from backtest_market import BacktestHistoryError, _calendar_cache
+from data_provider import BACKTEST_HISTORY_PLAN, BACKTEST_MAX_SOURCE_SECONDS, DataProvider, TW_TZ, _bounded_json_get
 import data_provider
 
 
 TODAY = date(2026, 9, 21)
+AFTER_CLOSE = datetime(2026, 9, 21, 15, 30, tzinfo=TW_TZ)
+FIXTURE_HOLIDAY = date(2026, 9, 18)
+
+
+class FixtureExchangeReports:
+    def __init__(self, latest=TODAY):
+        self.sessions = [stamp.date() for stamp in pd.bdate_range(end=latest, periods=420)
+                         if stamp.date() != FIXTURE_HOLIDAY]
+        self.yahoo = self.sessions
+        self.stock = self.sessions
+        self.calls = []
+
+    @staticmethod
+    def month_rows(days, day):
+        return [[f"{d.year - 1911}/{d:%m/%d}"] for d in days if d.replace(day=1) == day]
+
+    def load(self, url):
+        self.calls.append(url)
+        parsed = urlsplit(url)
+        params = parse_qs(parsed.query)
+        path = parsed.path.rsplit("/", 1)[-1]
+        if "finance/chart/" in parsed.path:
+            size = len(self.yahoo)
+            timestamps = [int(datetime(d.year, d.month, d.day, 0, 30, tzinfo=TW_TZ).timestamp())
+                          for d in self.yahoo]
+            return {"chart": {"result": [{"timestamp": timestamps, "indicators": {"quote": [{
+                "open": [100] * size, "high": [120] * size, "low": [90] * size,
+                "close": [110] * size, "volume": [1000] * size,
+            }]}}]}}
+        requested = params["date"][0].replace("/", "")
+        if path == "holidaySchedule":
+            year = int(requested)
+            rows = [[f"{year}-01-01", "元旦"], [f"{year}-02-16", "開始交易日"]]
+            if year == FIXTURE_HOLIDAY.year:
+                rows.append([FIXTURE_HOLIDAY.isoformat(), "測試休市日"])
+            return {"date": f"{year}0101", "stat": "ok", "queryYear": year,
+                    "fields": ["日期", "名稱"], "total": len(rows), "data": rows}
+        month = date.fromisoformat(f"{requested[:4]}-{requested[4:6]}-01")
+        if path == "MI_5MINS_HIST":
+            rows = self.month_rows(self.sessions, month)
+            return {"date": requested, "stat": "OK",
+                    "title": f"{month.year - 1911}年{month:%m}月 發行量加權股價指數歷史資料",
+                    "fields": ["日期"], "total": len(rows), "data": rows}
+        if path == "tradingIndex":
+            rows = self.month_rows(self.sessions, month)
+            return {"date": requested, "stat": "ok", "tables": [{
+                "date": requested, "title": "日成交量值指數", "fields": ["日期"],
+                "totalCount": len(rows), "data": rows,
+            }]}
+        prices = ["100", "120", "90", "110"]
+        if path == "STOCK_DAY":
+            code = params["stockNo"][0]
+            rows = [row + prices + ["1,000"] for row in self.month_rows(self.stock, month)]
+            return {"date": requested, "stat": "OK",
+                    "title": f"{month.year - 1911}年{month:%m}月 {code} 測試標的 各日成交資訊",
+                    "fields": ["日期", "開盤價", "最高價", "最低價", "收盤價", "成交股數"],
+                    "total": len(rows), "data": rows}
+        if path == "tradingStock":
+            rows = [row + prices + ["2"] for row in self.month_rows(self.stock, month)]
+            return {"date": requested, "stat": "ok", "code": params["code"][0], "tables": [{
+                "date": requested, "title": "個股日成交資訊",
+                "fields": ["日 期", "開盤", "最高", "最低", "收盤", "成交張數"],
+                "totalCount": len(rows), "data": rows,
+            }]}
+        raise AssertionError(f"unexpected fixture request {url}")
 
 
 def fixture(count=60, *, source="twse", end="2026-09-21"):
@@ -51,31 +118,39 @@ def run(frame, days=30, **kwargs):
 
 
 class CashBacktestTests(TestCase):
-    def test_bounded_yahoo_loader_covers_each_window_in_one_request(self):
+    def setUp(self):
+        _calendar_cache.clear()
+        self.addCleanup(_calendar_cache.clear)
+
+    def test_yahoo_uses_one_quote_request_and_bounded_calendar_per_window(self):
         self.assertEqual(set(BACKTEST_HISTORY_PLAN), {60, 120, 210, 395})
-        for required, (history_range, _) in BACKTEST_HISTORY_PLAN.items():
-            dates = pd.bdate_range(end="2026-09-21", periods=required)
-            payload = {"chart": {"result": [{
-                "timestamp": [int(stamp.timestamp()) for stamp in dates],
-                "indicators": {"quote": [{key: [100.0] * required for key in
-                                           ("open", "high", "low", "close", "volume")}]},
-            }]}}
-            response = SimpleNamespace(iter_content=lambda chunk_size: [json.dumps(payload).encode()], close=lambda: None)
-            with patch("data_provider.requests.get", return_value=response) as get, \
-                 patch("data_provider.DataProvider._fetch_twse_month", side_effect=AssertionError("unneeded official")):
-                data = DataProvider.get_backtest_history("2330.TW", required)
-            self.assertGreaterEqual(len(data), required)
-            self.assertEqual(data.attrs["route"]["source"], "yahoo")
-            self.assertIn("range=" + history_range, get.call_args.args[0])
-            self.assertEqual(get.call_count, 1)
-            self.assertEqual(get.call_args.kwargs["timeout"], (1, 1.5))
-            self.assertTrue(get.call_args.kwargs["stream"])
+        for required, (history_range, month_limit) in BACKTEST_HISTORY_PLAN.items():
+            with self.subTest(required=required):
+                _calendar_cache.clear()
+                reports = FixtureExchangeReports()
+                with patch("data_provider._bounded_json_get", side_effect=reports.load):
+                    data = DataProvider.get_backtest_history("2330.TW", required, now=AFTER_CLOSE)
+                expected = reports.sessions[-required:]
+                self.assertEqual(list(data.index.date), expected)
+                self.assertNotIn(FIXTURE_HOLIDAY, data.index.date)
+                self.assertEqual(data.attrs["route"]["source"], "yahoo")
+                self.assertEqual(data.attrs["route"]["session_calendar"], "twse_index")
+                yahoo = [url for url in reports.calls if "finance/chart" in url]
+                index = [url for url in reports.calls if "MI_5MINS_HIST" in url]
+                self.assertEqual(len(yahoo), 1)
+                self.assertIn("range=" + history_range, yahoo[0])
+                self.assertTrue(1 <= len(index) <= month_limit)
+                self.assertEqual(len(index), len(set(index)))
+                self.assertFalse(any("STOCK_DAY" in url for url in reports.calls))
 
     def test_official_fallback_has_distinct_bounded_months_and_workers(self):
         active = 0
         maximum = 0
         calls = []
         guard = threading.Lock()
+
+        reports = FixtureExchangeReports()
+        reports.yahoo = []
 
         def fake_month(stock_id, target, bounded):
             nonlocal active, maximum
@@ -88,13 +163,14 @@ class CashBacktestTests(TestCase):
                 active -= 1
             return []
 
-        with patch("data_provider.requests.get", side_effect=RuntimeError("offline")) as get, \
+        with patch("data_provider._bounded_json_get", side_effect=reports.load), \
              patch("data_provider.DataProvider._fetch_twse_month", side_effect=fake_month):
-            result = DataProvider.get_backtest_history("2330.TW", 395)
-        self.assertTrue(result.empty)
-        self.assertEqual(get.call_count, 1)
-        self.assertEqual(len(calls), 24)
-        self.assertEqual(len({month for _, month, _ in calls}), 24)
+            with self.assertRaisesRegex(BacktestHistoryError, "session_data_unverified"):
+                DataProvider.get_backtest_history("2330.TW", 395, now=AFTER_CLOSE)
+        expected_months = {day.strftime("%Y-%m") for day in reports.sessions[-395:]}
+        self.assertLessEqual(len(calls), 24)
+        self.assertEqual(len(calls), len(expected_months))
+        self.assertEqual({month for _, month, _ in calls}, expected_months)
         self.assertTrue(all(bounded for _, _, bounded in calls))
         self.assertGreater(maximum, 1)
         self.assertLessEqual(maximum, 6)
@@ -105,6 +181,88 @@ class CashBacktestTests(TestCase):
             with self.assertRaises(ValueError):
                 DataProvider.get_backtest_history("2330.TW", 3680)
         get.assert_not_called()
+
+    def test_stale_and_incomplete_yahoo_use_the_proper_exchange(self):
+        cases = (
+            ("stale", "2330.TW", "twse", "STOCK_DAY", "tradingStock", 1000),
+            ("missing_session", "6488.TWO", "tpex", "tradingStock", "STOCK_DAY", 2000),
+            ("duplicate_session", "2330.TW", "twse", "STOCK_DAY", "tradingStock", 1000),
+        )
+        for defect, ticker, source, official, alternative, volume in cases:
+            with self.subTest(defect=defect):
+                _calendar_cache.clear()
+                reports = FixtureExchangeReports()
+                sessions = reports.sessions
+                if defect == "stale":
+                    reports.yahoo = sessions[:-3]
+                elif defect == "missing_session":
+                    reports.yahoo = sessions[:-17] + sessions[-16:]
+                else:
+                    reports.yahoo = sessions[: -17] + [sessions[-17]] + sessions[-17:]
+                self.assertGreaterEqual(len(reports.yahoo), 60)
+                with patch("data_provider._bounded_json_get", side_effect=reports.load):
+                    actual = DataProvider.get_backtest_history(ticker, 60, now=AFTER_CLOSE)
+                self.assertEqual(list(actual.index.date), sessions[-60:])
+                self.assertEqual(actual.attrs["route"]["source"], source)
+                self.assertEqual(actual.attrs["route"]["asof"], TODAY.isoformat())
+                self.assertTrue((actual.Volume == volume).all())
+                self.assertTrue(any(official in url for url in reports.calls))
+                self.assertFalse(any(alternative in url for url in reports.calls))
+                result = Backtester.run(ticker, 30, frame=actual, now=TODAY)
+                self.assertEqual(result["status"], "success")
+                self.assertEqual(result["source"], source)
+                self.assertEqual(result["window_end"], TODAY.isoformat())
+
+    def test_neither_source_may_fill_missing_trading_days_from_older_bars(self):
+        reports = FixtureExchangeReports()
+        reports.yahoo = reports.sessions[:-14] + reports.sessions[-13:]
+        reports.stock = reports.sessions[:-5] + reports.sessions[-4:]
+        original_history = DataProvider.get_backtest_history
+        with patch("data_provider._bounded_json_get", side_effect=reports.load), \
+             patch.object(DataProvider, "get_backtest_history", wraps=lambda ticker, window:
+                          original_history(ticker, window, now=AFTER_CLOSE)):
+            result = Backtester.run("2330.TW", 30, now=TODAY)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "session_data_unverified")
+
+    def test_recent_index_report_without_the_verified_session_is_a_calendar_error(self):
+        reports = FixtureExchangeReports()
+        reports.sessions = reports.sessions[:-1]
+        original_history = DataProvider.get_backtest_history
+        with patch("data_provider._bounded_json_get", side_effect=reports.load), \
+             patch.object(DataProvider, "get_backtest_history", wraps=lambda ticker, window:
+                          original_history(ticker, window, now=AFTER_CLOSE)):
+            result = Backtester.run("2330.TW", 30, now=TODAY)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "calendar_unverified")
+        self.assertFalse(any("STOCK_DAY" in url for url in reports.calls))
+
+    def test_price_outside_ohlc_range_routes_to_verified_exchange(self):
+        reports = FixtureExchangeReports()
+
+        def load(url):
+            payload = reports.load(url)
+            if "finance/chart" in url:
+                payload["chart"]["result"][0]["indicators"]["quote"][0]["close"][-2] = 130
+            return payload
+
+        with patch("data_provider._bounded_json_get", side_effect=load):
+            actual = DataProvider.get_backtest_history("2330.TW", 60, now=AFTER_CLOSE)
+        self.assertEqual(actual.attrs["route"]["source"], "twse")
+
+    def test_intraday_at_month_boundary_ignores_current_quote_and_uses_last_prior_day(self):
+        now = datetime(2026, 10, 1, 14, 59, tzinfo=TW_TZ)
+        reports = FixtureExchangeReports(latest=now.date())
+        with patch("data_provider._bounded_json_get", side_effect=reports.load):
+            data = DataProvider.get_backtest_history("2330.TW", 60, now=now)
+        self.assertEqual(data.attrs["route"]["source"], "yahoo")
+        self.assertEqual(data.attrs["route"]["asof"], "2026-09-30")
+        self.assertEqual(list(data.index.date), reports.sessions[-61:-1])
+
+    def test_day_after_exchange_holiday_is_not_required_until_after_close(self):
+        with patch("data_provider._bounded_json_get", side_effect=FixtureExchangeReports().load):
+            data = DataProvider.get_backtest_history("2330.TW", 60, now=AFTER_CLOSE - timedelta(hours=1))
+        self.assertEqual(data.attrs["route"]["asof"], "2026-09-17")
 
     def test_provider_import_does_not_request_network(self):
         with patch("requests.get", side_effect=AssertionError("import requested network")) as get:
@@ -121,7 +279,7 @@ class CashBacktestTests(TestCase):
                 _bounded_json_get("https://example.invalid/fixture")
         self.assertEqual(closed, [True])
         self.assertEqual(get.call_args.kwargs["timeout"], (1, 1.5))
-        self.assertEqual(BACKTEST_MAX_SOURCE_SECONDS, 20)
+        self.assertEqual(BACKTEST_MAX_SOURCE_SECONDS, 45)
 
     def test_next_open_gap_and_affordable_whole_shares(self):
         frame = fixture()

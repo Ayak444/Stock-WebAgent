@@ -6,6 +6,7 @@ import time
 import unittest
 from concurrent.futures import Future
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -111,18 +112,36 @@ class DashboardReliabilityTests(unittest.TestCase):
         self.assertEqual(client.options.postgrest_client_timeout, 8)
         self.assertIsNotNone(client.auth)
 
-    def test_analysis_response_survives_history_save_failure(self):
+    def test_analysis_returns_the_caller_result_without_publication(self):
         import main
-        req = SimpleNamespace(targets=[], mode='quick')
+        from models import AnalyzeRequest
+
         async def scenario():
-            with patch.object(main, '_analyze_targets_async', AsyncMock(return_value=([], 'fake-fx'))), \
-                 patch.object(main.db, 'save_analysis', side_effect=RuntimeError('test-only')), \
-                 patch.object(main.websocket_system, 'price_broadcaster', None):
-                result = await main.analyze(req)
-                self.assertEqual(result['status'], 'success')
-                await asyncio.gather(*list(main._analysis_save_tasks))
-        with self.assertLogs('main', 'WARNING'):
-            asyncio.run(scenario())
+            for cost, shares, profit in ((80, 12, 25.0), (0, 0, 0.0)):
+                with self.subTest(cost=cost):
+                    req = AnalyzeRequest(targets=[{'id': '2330.TW', 'name': 'test-only position',
+                                                   'type': '台股', 'cost': cost, 'shares': shares}])
+                    analysis = [{'ticker': '2330.TW', 'name': 'test-only position', 'price': 100, 'pl': profit}]
+                    provider = AsyncMock(return_value=(analysis, 'fake-fx'))
+                    fake_publisher = Mock(push_analysis_result=AsyncMock())
+                    with patch.object(main, '_analyze_targets_async', provider), \
+                         patch.object(main, 'db') as store, \
+                         patch.object(main, 'notifier') as notifier, \
+                         patch('websocket_system.price_broadcaster', fake_publisher), \
+                         patch.object(main.ws_manager, 'broadcast', new_callable=AsyncMock) as broadcast:
+                        result = await main.analyze(req)
+                        await asyncio.sleep(0)
+                    self.assertEqual(result['status'], 'success')
+                    self.assertEqual(result['data'], analysis)
+                    self.assertEqual(result['fx'], 'fake-fx')
+                    targets, mode = provider.await_args.args
+                    self.assertEqual((targets[0].cost, targets[0].shares, mode), (cost, shares, 'quick'))
+                    self.assertEqual(store.mock_calls, [])
+                    self.assertEqual(notifier.mock_calls, [])
+                    fake_publisher.push_analysis_result.assert_not_awaited()
+                    broadcast.assert_not_awaited()
+
+        asyncio.run(scenario())
 
     def test_analysis_timeout_returns_retryable_504(self):
         import main
@@ -136,6 +155,82 @@ class DashboardReliabilityTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as caught:
                 asyncio.run(main.analyze(SimpleNamespace(targets=[], mode='quick')))
         self.assertEqual(caught.exception.status_code, 504)
+
+    def test_scheduled_market_history_excludes_position_fields(self):
+        import main
+
+        db = Database.__new__(Database)
+        db.supabase = Mock()
+        market_row = {'ticker': '2330.TW', 'name': 'Fixture Market', 'price': 100,
+                      'score': 40, 'advice': 'fixture advice', 'signals': ['notice']}
+        result = {**market_row, 'pl': 37.25, 'cost': 72.86, 'shares': 12}
+        with patch.object(main, 'db', db), \
+             patch.object(main, '_analyze_targets_async', AsyncMock(return_value=([result], 'fixture'))) as analyze, \
+             patch.object(main.notifier, 'send') as send:
+            asyncio.run(main.daily_analysis_task_async())
+        self.assertEqual([(target.id, target.cost, target.shares) for target in analyze.await_args.args[0]],
+                         [('2330.TW', 0, 0), ('0050.TW', 0, 0)])
+        db.supabase.table.assert_called_once_with('market_analysis_history')
+        db.supabase.table.return_value.insert.assert_called_once_with([market_row])
+        market_caption = send.call_args.args[1]
+        self.assertIn('Fixture Market', market_caption)
+        self.assertNotIn('損益', market_caption)
+        self.assertNotIn('37.25', market_caption)
+
+    def test_public_history_only_uses_the_projected_market_table(self):
+        import main
+
+        db = Database.__new__(Database)
+        db.supabase = Mock()
+        query = db.supabase.table.return_value
+        safe = {'ticker': '2330.TW', 'name': 'Fixture Market', 'price': 100, 'score': 40,
+                'advice': 'test advice', 'signals': [], 'id': 1, 'created_at': '2026-10-01T02:00:00Z'}
+        returned = {**safe, 'pl_percent': 30, 'cost': 77, 'internal_notes': 'not a public column'}
+        select = query.select.return_value
+        select.order.return_value.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(data=[returned])
+        select.execute.return_value = SimpleNamespace(data=[returned, returned])
+        with patch.object(main, 'db', db):
+            self.assertEqual(main.history('2330.TW', 2), {'status': 'success', 'data': [safe]})
+            self.assertEqual(main.history_tickers(), {'status': 'success', 'data': [
+                {'ticker': '2330.TW', 'name': 'Fixture Market'},
+            ]})
+        self.assertEqual([call.args for call in db.supabase.table.call_args_list],
+                         [('market_analysis_history',), ('market_analysis_history',)])
+        self.assertEqual(set(query.select.call_args_list[0].args[0].split(',')), set(safe))
+        self.assertEqual(query.select.call_args_list[1].args[0], 'ticker,name')
+
+        db.supabase.reset_mock()
+        db.supabase.table.side_effect = RuntimeError('fixture migration pending')
+        with self.assertLogs('database', 'WARNING'), patch.object(main, 'db', db):
+            self.assertEqual(main.history(), {'status': 'success', 'data': []})
+            self.assertEqual(main.history_tickers(), {'status': 'success', 'data': []})
+        self.assertEqual([call.args for call in db.supabase.table.call_args_list],
+                         [('market_analysis_history',), ('market_analysis_history',)])
+
+    def test_public_price_stream_continues_with_market_only_payload(self):
+        from websocket_system import PriceStreamBroadcaster
+
+        manager = SimpleNamespace(user_subscriptions={'fixture': {'2330.TW'}}, broadcast=AsyncMock())
+        broadcaster = PriceStreamBroadcaster(manager)
+
+        async def send(message, *, room_id):
+            if room_id == 'live':
+                broadcaster.streaming = False
+
+        manager.broadcast.side_effect = send
+        provider = SimpleNamespace(get_multiple_prices=AsyncMock(return_value={'2330.TW': 100.0}))
+        broadcaster.streaming = True
+        asyncio.run(asyncio.wait_for(broadcaster._stream_loop(provider, interval=0), timeout=1))
+        quote = {'type': 'price_update', 'ticker': '2330.TW', 'price': 100.0, 'change_pct': 0}
+        self.assertEqual([(call.args[0], call.kwargs['room_id']) for call in manager.broadcast.await_args_list],
+                         [(quote, 'prices'), (quote, 'live')])
+
+    def test_market_history_rollout_documents_preserving_the_legacy_table(self):
+        setup = Path('MANUAL_SETUP.md').read_text(encoding='utf-8')
+        self.assertIn('004_market_analysis_history.sql', setup)
+        self.assertIn('遷移保留原始資料', setup)
+        migration = Path('migrations/004_market_analysis_history.sql').read_text(encoding='utf-8')
+        self.assertNotRegex(migration.upper(), r'\b(DROP\s+TABLE|DELETE\s+FROM|TRUNCATE)\b')
 
     @unittest.skipUnless(shutil.which('node'), 'Node optional; standalone browser check available')
     def test_actual_browser_helpers_without_network(self):

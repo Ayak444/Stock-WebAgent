@@ -11,6 +11,7 @@ import pandas as pd
 import requests as http_requests
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from uuid import uuid4
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query, Request, Response, Depends
 from pydantic import BaseModel
@@ -21,12 +22,10 @@ from fastapi.staticfiles import StaticFiles
 
 # 新的核心模塊
 from cache_layer import cache_manager
-from route_gateway import ai_gateway, audit, DEFAULT_GROQ_MODEL, AIUnavailable
+from route_gateway import ai_caller, ai_gateway, audit, DEFAULT_GROQ_MODEL, AIUnavailable
 from async_data_provider import get_async_provider, close_async_provider
 from task_queue import job_runner
 from websocket_system import ws_manager, msg_handler, initialize_websocket_system, shutdown_websocket_system
-import websocket_system
-_analysis_save_tasks = set()
 # 原有模塊
 from routing_policy import get_sentiment_analysis
 from sentiment_service import sentiment_service
@@ -47,7 +46,7 @@ from market_insights import market_insights, recent_unique_news
 from valuation_service import valuation_service, calculate_valuation
 from notifier import DiscordNotifier
 from volume_alerts import AccountVolumeAlertConfig, AccountVolumeAlertMonitor, should_startup_catchup
-from etf_golden_cross_alerts import ETFAlertConfig, ETFGoldenCrossMonitor, SCAN_TIME, is_etf_alert_time
+from etf_golden_cross_alerts import ETFAlertConfig, ETFGoldenCrossMonitor, SCAN_TIMES, is_etf_alert_time
 from account_alert_security import (SESSION_COOKIE, SESSION_AGE_SECONDS, issue_session,
                                     read_session, encrypt_webhook)
 from account_alert_security import decrypt_webhook
@@ -128,7 +127,7 @@ class MaiAgentClient:
             error = AIUnavailable("ai_network_error")
         except Exception:
             error = AIUnavailable("ai_unavailable")
-        return {"status": "error", "code": error.code, "message": error.message}
+        return error.response()
 
     async def send_message_async(self, content: str, conversation_id: str = None) -> str:
         return await asyncio.to_thread(self.send_message, content, conversation_id)
@@ -137,6 +136,50 @@ class MaiAgentClient:
         return await asyncio.to_thread(self.chat, user_message, conversation_id)
 
 mai_client = MaiAgentClient(MAIAGENT_API_KEY, MAIAGENT_CHATBOT_ID, MAIAGENT_WEBCHAT_ID)
+
+
+async def _bind_ai_caller(request: Request):
+    try:
+        user_id = read_session(request.cookies.get(SESSION_COOKIE))
+    except RuntimeError:
+        user_id = None
+    if isinstance(user_id, str) and user_id:
+        identity = ("account", user_id)
+    else:
+        # The ASGI server decides whether to trust any configured reverse proxy.
+        try:
+            address = ip_address(request.client.host) if request.client else None
+        except ValueError:
+            address = None
+        identity = ("peer", str(getattr(address, "ipv4_mapped", None) or address or "unknown"))
+    token = ai_caller.set(identity)
+    try:
+        yield
+    finally:
+        ai_caller.reset(token)
+
+
+def _ai_preflight():
+    if mai_client.enabled:
+        try:
+            ai_gateway.admit_request()
+        except AIUnavailable as exc:
+            return exc
+    return None
+
+
+def _ai_http_result(result):
+    if "retry_after" in result:
+        return JSONResponse(status_code=429, content=result,
+                            headers={"Retry-After": str(result["retry_after"])})
+    return result
+
+
+async def _admit_direct_ai(_caller=Depends(_bind_ai_caller)):
+    denied = _ai_preflight()
+    if denied:
+        raise HTTPException(status_code=429, detail=denied.response(),
+                            headers={"Retry-After": str(denied.retry_after)})
 
 # 後台任務調度器
 scheduler = None
@@ -147,33 +190,18 @@ except ImportError:
     pass
 
 
+def _daily_market_targets():
+    return [
+        StockTarget("2330.TW", "台積電", "台股", 0, 0),
+        StockTarget("0050.TW", "元大台灣50", "ETF", 0, 0),
+    ]
+
+
 async def daily_analysis_task_async():
-    """非同步每日分析與資產配置報告任務"""
-    # Global summaries must not inspect any user's private watch portfolio.
-    portfolio = []
-    
-    targets = []
-    if portfolio:
-        for item in portfolio:
-            code = item.get("code", "")
-            if code:
-                if not code.endswith(".TW") and not code.endswith(".TWO"):
-                    code += ".TW"
-                cost = float(item.get("cost", 0)) if item.get("cost") else 0
-                shares = int(item.get("shares", 0)) if item.get("shares") else 0
-                targets.append(StockTarget(code, item.get("name", code), "自選", cost, shares))
-    
-    # 若無資產配置，退回預設名單
-    if not targets:
-        targets = [
-            StockTarget("2330.TW", "台積電", "台股", 1000, 1000),
-            StockTarget("0050.TW", "元大台灣50", "ETF", 180, 1000),
-        ]
-        
-    results, _ = await _analyze_targets_async(targets)
-    db.save_analysis(results)
+    results, _ = await _analyze_targets_async(_daily_market_targets())
+    await asyncio.to_thread(db.save_market_analysis, results)
     desc = notifier.format_analysis(results)
-    notifier.send(f"📊 每日投資組合與台股分析 {datetime.now().strftime('%Y-%m-%d')}", desc)
+    notifier.send(f"📊 每日台股分析 {datetime.now().strftime('%Y-%m-%d')}", desc)
 
 
 async def _load_holder_alert_market(ticker: str):
@@ -244,11 +272,12 @@ async def lifespan(app: FastAPI):
             )
 
     if etf_alert_config.ready:
-        job_runner.schedule_daily(
-            "daily_etf_golden_cross", "ETF 低檔黃金交叉 Discord 通知",
-            etf_alert_monitor.run, hour=SCAN_TIME.hour, minute=SCAN_TIME.minute,
-            timezone_name="Asia/Taipei",
-        )
+        for slot, start in enumerate(SCAN_TIMES):
+            job_runner.schedule_daily(
+                f"daily_etf_golden_cross_{slot}", "ETF 低檔黃金交叉 Discord 通知",
+                etf_alert_monitor.run, hour=start.hour, minute=start.minute,
+                timezone_name="Asia/Taipei",
+            )
         if is_etf_alert_time():
             await job_runner.run_high_priority(
                 "ETF 低檔黃金交叉 Discord 通知（啟動補跑）", etf_alert_monitor.run,
@@ -320,7 +349,7 @@ async def _analyze_targets_async(targets, mode="quick"):
     if mode == "deep" and mai_client.enabled:
         try:
             news_list = (await asyncio.to_thread(NewsCrawler.fetch_all, limit_per_source=3))[:5]
-            news_text = "\n".join(n.get("title", "") for n in news_list)
+            news_text = "\n".join(str(n.get("title", ""))[:500] for n in news_list)
         except Exception:
             news_text = "News unavailable"
 
@@ -376,6 +405,11 @@ async def _analyze_targets_async(targets, mode="quick"):
                         analysis = await asyncio.to_thread(deep_analysis, t.id, indicators, news_text)
                         combined_advice, combined_score = analysis["advice"], analysis["score"]
                         ai_route.update(used=True, reason="success")
+                    except AIUnavailable as exc:
+                        if exc.retry_after is None:
+                            ai_route["reason"] = "ai_failed_using_technical"
+                        else:
+                            ai_route.update(reason=exc.code, retry_after=exc.retry_after)
                     except Exception:
                         ai_route["reason"] = "ai_failed_using_technical"
             audit("analysis", "ai" if ai_route["used"] else "technical", ai_route["reason"])
@@ -526,16 +560,16 @@ def _ai_enrich_relation_profile(ticker: str, name: str, industry: str):
         r = http_requests.get(url, headers=headers, timeout=5)
         data = r.json()
         if "news" in data:
-            recent_news = [item.get("title", "") for item in data["news"] if item.get("title")]
-    except Exception as e:
-        print(f"Fetch Ticker News Error: {e}")
+            recent_news = [str(item["title"])[:500] for item in data["news"][:5] if item.get("title")]
+    except Exception:
+        logger.warning("screener_ai_news_unavailable")
 
     news_text = "\n".join([f"- {title}" for title in recent_news]) if recent_news else "近期無重大新聞"
 
     # 2. 組合新聞與思考鏈的 Prompt
     prompt = (
         "你是一位資深的台股產業研究員，擅長挖掘隱藏供應鏈與最新市場題材。\n"
-        f"請針對標的「{ticker} {name}」進行深度分析，並參考以下最新新聞動態來定義其最新概念標籤：\n"
+        f"請針對標的「{ticker} {name[:200]}」進行深度分析，並參考以下最新新聞動態來定義其最新概念標籤：\n"
         f"【近期新聞】：\n{news_text}\n\n"
         "請依照以下步驟思考：\n"
         "1. 識別該公司的核心營收來源。\n"
@@ -569,18 +603,14 @@ def _ai_enrich_relation_profile(ticker: str, name: str, industry: str):
         data = json.loads(clean_json, strict=False)
         if isinstance(data, dict) and "name" in data:
             return data
-    except Exception as e:
-        print(f"AI Enricher JSON Parse Error: {e}\nRaw Content: {clean_json}")
+    except Exception:
+        logger.warning("screener_ai_response_invalid")
     
     return None
 
 def daily_analysis_task():
-    default_targets = [
-        StockTarget("2330.TW", "台積電", "台股", 1000, 1000),
-        StockTarget("0050.TW", "元大台灣50", "ETF", 180, 1000),
-    ]
-    results, _ = _analyze_targets(default_targets)
-    db.save_analysis(results)
+    results, _ = _analyze_targets(_daily_market_targets())
+    db.save_market_analysis(results)
     desc = notifier.format_analysis(results)
     notifier.send(f"📊 台股分析 {datetime.now().strftime('%Y-%m-%d')}", desc)
 
@@ -677,10 +707,12 @@ def health():
     queue_stats = job_runner.get_stats()
     ws_stats = ws_manager.get_stats()
     cache_stats_data = cache_manager.get_stats()
+    deployment_sha = os.getenv("RENDER_GIT_COMMIT", "")
     
     return {
         "status": "ok",
         "version": "4.0",
+        **({"deployment_sha": deployment_sha.lower()} if re.fullmatch(r"[0-9a-fA-F]{40}", deployment_sha) else {}),
         "timestamp": datetime.now().isoformat(),
         
         # 傳統系統
@@ -708,6 +740,11 @@ def health():
             "volume_alerts": volume_alert_monitor.status(),
         }
     }
+
+
+@app.get("/api/etf-alerts/status")
+async def etf_alert_status():
+    return JSONResponse(content=await etf_alert_monitor.status(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/holder-alerts/status")
@@ -748,7 +785,7 @@ async def macro_data():
     data = await async_provider.get_macro_indices()
     return {"status": "success", "data": data}
 
-@app.post("/analyze")
+@app.post("/analyze", dependencies=[Depends(_bind_ai_caller)])
 async def analyze(req: AnalyzeRequest):
     """
     異步分析端點
@@ -757,23 +794,14 @@ async def analyze(req: AnalyzeRequest):
     targets = [StockTarget(t.id, t.name, t.type, t.cost, t.shares) for t in req.targets]
 
     try:
-        results, fx_note = await asyncio.wait_for(_analyze_targets_async(targets, req.mode), timeout=55)
-        # Persistence is best effort and never blocks the event loop or quote response.
-        async def persist():
-            try:
-                await asyncio.wait_for(asyncio.to_thread(db.save_analysis, results), timeout=8)
-            except Exception:
-                logger.warning("analysis_history_save unavailable")
-        if len(_analysis_save_tasks) < 4:
-            task = asyncio.create_task(persist())
-            _analysis_save_tasks.add(task)
-            task.add_done_callback(_analysis_save_tasks.discard)
-
-        # 並行推送到 WebSocket 客戶端
-        for result in results:
-            if websocket_system.price_broadcaster:
-                await websocket_system.price_broadcaster.push_analysis_result(result['ticker'], result)
-        
+        denied = _ai_preflight() if req.mode == "deep" else None
+        mode = "quick" if denied else req.mode
+        results, fx_note = await asyncio.wait_for(_analyze_targets_async(targets, mode), timeout=55)
+        if denied:
+            for result in results:
+                result["ai_route"] = {"requested": "deep", "used": False, "reason": denied.code,
+                                      "retry_after": denied.retry_after}
+        # This response can include private position inputs and derived results.
         return {
             "status": "success",
             "data": results,
@@ -787,35 +815,41 @@ async def analyze(req: AnalyzeRequest):
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/chat")
+@app.post("/chat", dependencies=[Depends(_bind_ai_caller)])
 async def chat(req: ChatRequest):
     payload = _extract_screener_prompt_payload(req.message)
+    denied = _ai_preflight()
     if payload:
         # 移至 Thread Pool 執行，避免阻塞主迴圈
         data = await asyncio.to_thread(
             analyze_related_stocks,
             payload["targets"],
             payload["filters"],
-            ai_enricher=_ai_enrich_relation_profile if mai_client.enabled else None
+            ai_enricher=_ai_enrich_relation_profile if mai_client.enabled and not denied else None
         )
         legacy_data = _to_legacy_screener_shape(data)
-        return {
+        result = {
             "status": "success",
             "reply": json.dumps(legacy_data, ensure_ascii=False),
             "conversation_id": "local-screener"
         }
+        if denied:
+            result["ai_route"] = denied.response()
+        return result
 
     if not mai_client.enabled:
         return {"status": "error", "message": "MaiAgent 未設定，請檢查環境變數"}
+    if denied:
+        return _ai_http_result(denied.response())
         
     conversation_id = getattr(req, 'conversation_id', None)
     user_msg = req.message
     
     rag_keywords = ["財報", "法說會", "資本支出", "營收", "毛利率", "淨利", "展望", "報告", "支出"]
     if any(kw in user_msg for kw in rag_keywords):
-        context_chunks = db.search_corporate_reports(user_msg)
+        context_chunks = await asyncio.to_thread(db.search_corporate_reports, user_msg[:300])
         if context_chunks:
-            context_str = "\n".join(context_chunks)
+            context_str = "\n".join(chunk[:2000] for chunk in context_chunks[:3] if isinstance(chunk, str))
             user_msg = (
                 f"請根據以下企業官方財報與法說會文獻內容，深入且精確地回答使用者的問題。"
                 f"如果文獻內容與問題無關，請結合您的金融知識回答。\n\n"
@@ -824,9 +858,9 @@ async def chat(req: ChatRequest):
             )
 
     result = await mai_client.chat_async(user_msg, conversation_id)
-    return result
+    return _ai_http_result(result)
 
-@app.post("/analyze_news")
+@app.post("/analyze_news", dependencies=[Depends(_admit_direct_ai)])
 async def analyze_news(req: NewsRequest):
     if not mai_client.enabled:
         return {"status": "error", "message": "MaiAgent 未設定"}
@@ -846,7 +880,7 @@ async def analyze_news(req: NewsRequest):
                 text = text[4:]
         return {"status": "success", "analysis": text.strip()}
     else:
-        return result
+        return _ai_http_result(result)
 
 @app.get("/news")
 def get_news(sources: str = "", limit: int = 5):
@@ -854,7 +888,7 @@ def get_news(sources: str = "", limit: int = 5):
     news = NewsCrawler.fetch_all(sources=source_list, limit_per_source=limit)
     return {"status": "success", "count": len(news), "data": news}
 
-@app.post("/news/analyze_batch")
+@app.post("/news/analyze_batch", dependencies=[Depends(_admit_direct_ai)])
 async def analyze_news_batch(req: NewsSourceRequest):
     if not mai_client.enabled:
         return {"status": "error", "message": "MaiAgent 未設定"}
@@ -867,7 +901,7 @@ async def analyze_news_batch(req: NewsSourceRequest):
     if not news_list:
         return {"status": "error", "message": "沒有抓到新聞"}
     combined = "\n".join([
-        f"{i+1}. [{n['source']}] {n['title']}"
+        f"{i+1}. [{str(n['source'])[:100]}] {str(n['title'])[:500]}"
         for i, n in enumerate(news_list)
     ])
     prompt = (
@@ -877,7 +911,7 @@ async def analyze_news_batch(req: NewsSourceRequest):
     )
     result = await mai_client.chat_async(prompt)
     if result["status"] != "success":
-        return result
+        return _ai_http_result(result)
     text = result["reply"].strip()
     if text.startswith("```"):
         text = text.split("```")[1]
@@ -917,7 +951,7 @@ async def analyze_news_batch(req: NewsSourceRequest):
         "data": news_list
     }
 
-@app.get("/auto_news")
+@app.get("/auto_news", dependencies=[Depends(_admit_direct_ai)])
 async def auto_news():
     if not mai_client.enabled:
         error = AIUnavailable("ai_not_configured")
@@ -929,7 +963,8 @@ async def auto_news():
             return {"status": "error", "message": "無新聞資料"}
         request_time = datetime.now(timezone(timedelta(hours=8)))
         published = [datetime.fromtimestamp(n['published_ts'], request_time.tzinfo).isoformat() for n in news]
-        titles = "\n".join([f"- [{n['source']}] 發布於 {stamp}: {n['title']}" for n, stamp in zip(news, published)])
+        titles = "\n".join(f"- [{str(n['source'])[:100]}] 發布於 {stamp}: {str(n['title'])[:500]}"
+                           for n, stamp in zip(news, published))
         prompt = (
             f"目前台北時間 {request_time.isoformat()}。新聞發布範圍 {min(published)} 至 {max(published)}。\n"
             "根據以下最近 72 小時財經新聞標題，撰寫一份 200 字內的台股摘要；不得將較早新聞說成今日發生。\n"
@@ -948,7 +983,7 @@ async def auto_news():
                 "news_window_hours": 72, "from_cache": False, "news_from_cache": False,
             }
         else:
-            return result
+            return _ai_http_result(result)
     except Exception:
         logger.warning("auto_news failure code=ai_unavailable")
         error = AIUnavailable("ai_unavailable")
@@ -1095,7 +1130,7 @@ def save_stress_test_final(req: StressTestRecordRequest, request: Request, user:
     _private_store_call(db.save_stress_test_record, user["id"], req.scenario, req.result)
     return {"status": "success"}
 
-@app.post("/screener/analyze")
+@app.post("/screener/analyze", dependencies=[Depends(_bind_ai_caller)])
 def screener_analyze(req: ScreenerAnalyzeRequest, request: Request):
     targets = req.targets or []
     source = req.source
@@ -1114,17 +1149,21 @@ def screener_analyze(req: ScreenerAnalyzeRequest, request: Request):
         "預估殖利率大於5%", "本益比低於同業平均", "營收連續三個月年月雙增"
     ]
 
+    denied = _ai_preflight()
     data = analyze_related_stocks(
         targets,
         default_conditions,
-        ai_enricher=_ai_enrich_relation_profile if mai_client.enabled else None
+        ai_enricher=_ai_enrich_relation_profile if mai_client.enabled and not denied else None
     )
-    return {
+    result = {
         "status": "success",
         "source": source,
         "targets_count": len(targets),
         "data": data
     }
+    if denied:
+        result["ai_route"] = denied.response()
+    return result
 
 @app.get("/stress_test/history")
 def get_stress_test_history_final(user: dict = Depends(_private_user)):
@@ -1298,9 +1337,12 @@ def put_account_volume_alerts(payload: AccountVolumeSettingsRequest,
         raise HTTPException(status_code=503, detail=_alert_store_message(exc)) from None
     return {"tickers": list(tickers), "webhook_configured": bool(ciphertext)}
 
-@app.get("/api/sentiment", response_model=SentimentResponse)
+@app.get("/api/sentiment", response_model=SentimentResponse, dependencies=[Depends(_bind_ai_caller)])
 async def get_sentiment():
-    return await asyncio.to_thread(sentiment_service.snapshot)
+    try:
+        return await asyncio.to_thread(sentiment_service.snapshot)
+    except AIUnavailable as exc:
+        return _ai_http_result(exc.response())
 
 @app.get("/market_status")
 def market_status():

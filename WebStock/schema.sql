@@ -1,4 +1,5 @@
 -- WebStock 系統資料庫結構 (PostgreSQL for Supabase)
+BEGIN;
 
 -- 1. 股票基本資訊表 (Stock Metadata)
 CREATE TABLE IF NOT EXISTS stock_info (
@@ -42,12 +43,31 @@ CREATE TABLE IF NOT EXISTS backtest_results (
 CREATE TABLE IF NOT EXISTS job_status (
     job_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     job_type VARCHAR(50) NOT NULL, -- 例如: 'DAILY_DATA_SYNC', 'BACKTEST_CALC'
-    status VARCHAR(20) NOT NULL, -- 'PENDING', 'IN_PROGRESS', 'COMPLETED', 'FAILED'
+    status VARCHAR(20) NOT NULL, -- 'PENDING', 'IN_PROGRESS', 'COMPLETED', 'PARTIAL', 'FAILED'
     progress_details TEXT, -- 存放 JSON 字串，例如 {"current_stock": "AAPL", "processed": 15, "total": 100}
     error_message TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_job_status_active
+    ON job_status (job_type, created_at DESC) WHERE status IN ('PENDING', 'IN_PROGRESS');
+
+ALTER TABLE job_status ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON job_status FROM PUBLIC;
+DO $$
+BEGIN
+    IF to_regrole('anon') IS NOT NULL THEN
+        REVOKE ALL ON job_status FROM anon;
+    END IF;
+    IF to_regrole('authenticated') IS NOT NULL THEN
+        REVOKE ALL ON job_status FROM authenticated;
+    END IF;
+    IF to_regrole('service_role') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE ON job_status TO service_role;
+    END IF;
+END;
+$$;
 
 -- 自動更新 updated_at 欄位的觸發器函數
 CREATE OR REPLACE FUNCTION update_modified_column()
@@ -58,6 +78,9 @@ BEGIN
 END;
 $$ language 'plpgsql';
 
+DROP TRIGGER IF EXISTS update_job_status_modtime ON job_status;
 CREATE TRIGGER update_job_status_modtime
 BEFORE UPDATE ON job_status
 FOR EACH ROW EXECUTE PROCEDURE update_modified_column();
+
+COMMIT;

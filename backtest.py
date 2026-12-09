@@ -8,7 +8,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import pandas as pd
 
 from analyzer import TechnicalAnalyzer
-from data_provider import DataProvider
+from backtest_market import BacktestHistoryError
+from data_provider import DataProvider, TW_TZ
 
 
 INITIAL_CAPITAL = Decimal("100000.00")
@@ -99,6 +100,16 @@ class Backtester:
         if frame is None:
             try:
                 frame = DataProvider.get_backtest_history(ticker, days + WARMUP_BARS)
+            except BacktestHistoryError as exc:
+                code = str(exc)
+                messages = {
+                    "invalid_ticker": "請輸入台股代號，例如 2330.TW 或 6488.TWO。",
+                    "calendar_unverified": "官方資料尚無法確認所需交易日，請稍後重試。",
+                    "session_data_unverified": "Yahoo 與官方行情皆未能提供所需的完整交易日資料。",
+                }
+                if code in messages:
+                    return error(code, messages[code])
+                return error("source_unavailable", "歷史行情來源目前無法取得")
             except Exception:
                 return error("source_unavailable", "歷史行情來源目前無法取得")
         if frame is None or frame.empty:
@@ -124,8 +135,8 @@ class Backtester:
             as_of = _date(data.index[-1])
             if source.get("asof") != as_of.isoformat():
                 return error("source_date_mismatch", "歷史行情來源日期與資料不一致")
-            today = now or datetime.now().date()
-            if not 0 <= (today - as_of).days <= 7:
+            today = now or datetime.now(TW_TZ).date()
+            if as_of > today or (not source.get("session_calendar") and (today - as_of).days > 7):
                 return error("stale_data", "歷史行情日期過時或超前")
             if len(data) < days + WARMUP_BARS:
                 return error("insufficient_data", "歷史行情不足回測窗口與 30 個交易日暖機期")
@@ -225,6 +236,7 @@ class Backtester:
             "window_end": _date(window.index[-1]).isoformat(),
             "source": source["source"], "as_of": as_of.isoformat(),
             "price_basis": source["price_basis"],
+            "session_calendar": source.get("session_calendar"),
             "costs": {"commission_rate": float(commission_rate),
                       "min_commission": float(min_commission),
                       "sell_tax_rate": float(sell_tax_rate),

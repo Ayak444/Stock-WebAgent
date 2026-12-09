@@ -1,8 +1,9 @@
-name: Wake Render for ETF alerts
+name: Verify Render ETF alert scan
 
 on:
   schedule:
-    - cron: '30 12 * * *'
+    - cron: '30 12 * * 1-5'
+    - cron: '0,30 13 * * 1-5'
   workflow_dispatch:
 
 permissions: {}
@@ -10,29 +11,40 @@ permissions: {}
 jobs:
   wake:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 17
     steps:
-      - name: Wait for the Render health endpoint
+      - name: Wake Render and wait for today's ETF scan
         shell: bash
         run: |
           response_file="$(mktemp)"
           trap 'rm -f -- "$response_file"' EXIT
+          market_date="$(TZ=Asia/Taipei date +%F)"
+          deadline=$((SECONDS + 900))
+          last_state=""
 
-          for attempt in 1 2 3 4 5; do
-            if status=$(curl --disable --silent --proto '=https' --connect-timeout 10 --max-time 20 \
-              --output "$response_file" --write-out '%{http_code}' \
-              https://ayak4-trading-strategy-bot-l4oa.onrender.com/health) &&
-              [[ "$status" == 200 ]] &&
-              jq -es 'length == 1 and .[0].status == "ok"' "$response_file" >/dev/null 2>&1; then
-              printf 'Render health check passed on attempt %s.\n' "$attempt"
-              exit 0
+          while (( SECONDS < deadline )); do
+            if curl --disable --fail --silent --proto '=https' --connect-timeout 5 --max-time 20 \
+              --output "$response_file" \
+              https://ayak4-trading-strategy-bot-l4oa.onrender.com/api/etf-alerts/status; then
+              outcome=$(jq -rs --arg day "$market_date" '
+                if length == 1 and .[0].market_date == $day then
+                  .[0].status | select(type == "string")
+                else empty end
+              ' "$response_file" 2>/dev/null) || outcome=""
+              case "$outcome" in
+                completed_no_signal|completed_delivered|market_closed)
+                  printf 'ETF scan for %s confirmed: %s.\n' "$market_date" "$outcome"
+                  exit 0
+                  ;;
+                running|pending|store_unavailable|market_data_unavailable|delivery_failed|delivery_in_progress|account_unavailable|webhook_unavailable|interrupted|disabled|invalid_config)
+                  last_state="$outcome"
+                  ;;
+              esac
             fi
 
-            printf 'Render health check did not pass on attempt %s of 5.\n' "$attempt"
-            if [[ "$attempt" != 5 ]]; then
-              sleep 15
-            fi
+            sleep 15
           done
 
-          echo 'Render did not return a healthy response.' >&2
+          printf 'ETF scan for %s remains unconfirmed (last state: %s). Check the next retry or service logs.\n' \
+            "$market_date" "${last_state:-unavailable}" >&2
           exit 1

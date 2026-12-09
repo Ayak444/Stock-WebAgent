@@ -30,11 +30,19 @@ class AnalyzeRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("message")
+    @classmethod
+    def require_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("請輸入問題")
+        return value
 
 
 class NewsRequest(BaseModel):
-    news_content: str
+    news_content: str = Field(min_length=1, max_length=16_000)
 
 
 class BacktestRequest(BaseModel):
@@ -46,7 +54,7 @@ class BacktestRequest(BaseModel):
 
 
 class NewsSourceRequest(BaseModel):
-    sources: Optional[List[str]] = None  # ['bloomberg', 'investing', 'ctee', 'udn']
+    sources: Optional[List[str]] = Field(default=None, max_length=12)
     limit: int = Field(default=10, ge=1, le=20)
 
 

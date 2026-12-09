@@ -2,10 +2,15 @@
 
 import asyncio
 import io
+import json
 import logging
+import shutil
+import subprocess
+import textwrap
 import unittest
 from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -110,6 +115,32 @@ class AccountLookupTests(unittest.TestCase):
         self.assertNotIn(ACCOUNT_EMAIL, str(error.exception))
         self.assertGreaterEqual(logging.getLogger("httpx").getEffectiveLevel(), logging.WARNING)
 
+    def test_status_and_lease_updates_are_scoped_to_current_scan_or_delivery(self):
+        store = Database.__new__(Database)
+        store.supabase = Mock()
+        execute = store.supabase.rpc.return_value.execute
+        execute.return_value = SimpleNamespace(data=True)
+        day = MARKET_DATE.isoformat()
+        self.assertTrue(store.claim_etf_alert_scan(day, 1, AFTER_CLOSE))
+        store.supabase.rpc.assert_called_once_with("claim_etf_alert_scan", {
+            "p_date": day, "p_slot": 1, "p_now": AFTER_CLOSE.isoformat(),
+        })
+        store.supabase.table.return_value.update.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = SimpleNamespace(data=[])
+        with self.assertRaisesRegex(RuntimeError, "etf_scan_lease_lost"):
+            store.finish_etf_alert_scan(day, 1, "completed_no_signal", AFTER_CLOSE)
+        scan = store.supabase.table.return_value.update.return_value
+        scan.eq.assert_called_once_with("market_date", day)
+        scan.eq.return_value.eq.assert_called_once_with("slot", 1)
+        scan.eq.return_value.eq.return_value.eq.assert_called_once_with("status", "running")
+
+        store.supabase.reset_mock()
+        store.finish_account_volume_event(ACCOUNT_ID, "etf-golden-cross:0050.TW", day, "sent", AFTER_CLOSE, AFTER_CLOSE)
+        update = store.supabase.table.return_value.update.return_value
+        for key, value in (("user_id", ACCOUNT_ID), ("ticker", "etf-golden-cross:0050.TW"),
+                           ("market_date", day), ("status", "claimed"), ("last_attempt_at", AFTER_CLOSE.isoformat())):
+            update.eq.assert_called_once_with(key, value)
+            update = update.eq.return_value
+
 
 class SignalTests(unittest.TestCase):
     def test_real_analyzer_crosses_as_k_leaves_oversold_range(self):
@@ -172,21 +203,46 @@ class FakeAccountStore:
             "webhook_ciphertext": encrypted_webhook,
         })
         self.events = {}
+        self.event_leases = {}
+        self.scans = {}
         self.claim_account_volume_event = AsyncMock(side_effect=self.claim)
+        self.get_account_volume_event_status = AsyncMock(side_effect=lambda *key: self.events.get(key))
         self.finish_account_volume_event = AsyncMock(side_effect=self.finish)
+        self.claim_etf_alert_scan = AsyncMock(side_effect=self.claim_scan)
+        self.get_etf_alert_scan_status = AsyncMock(side_effect=lambda day: self.scans.get(day, {}).get("status"))
+        self.finish_etf_alert_scan = AsyncMock(side_effect=self.finish_scan)
 
-    def claim(self, user_id, ticker, market_date, _now):
+    def claim(self, user_id, ticker, market_date, now):
         key = (user_id, ticker, market_date)
-        if self.events.get(key) in {"sent", "claimed"}:
+        state = self.events.get(key)
+        leased_at = self.event_leases.get(key, now)
+        if state == "sent" or (state == "claimed" and now - leased_at < timedelta(minutes=15)):
             return False
         self.events[key] = "claimed"
+        self.event_leases[key] = now
         return True
 
-    def finish(self, user_id, ticker, market_date, state, _now):
+    def finish(self, user_id, ticker, market_date, state, _now, claimed_at=None):
         key = (user_id, ticker, market_date)
         if self.events[key] != "claimed":
             raise AssertionError("event completion requires an active claim")
+        if claimed_at is not None and self.event_leases[key] != claimed_at:
+            raise AssertionError("event completion requires the current lease")
         self.events[key] = state
+
+    def claim_scan(self, day, slot, now):
+        previous = self.scans.get(day)
+        if previous and (previous["slot"] >= slot or previous["status"] in alerts.TERMINAL_STATES
+                         or now - previous["started_at"] < timedelta(minutes=16)):
+            return False
+        self.scans[day] = {"slot": slot, "status": "running", "started_at": now}
+        return True
+
+    def finish_scan(self, day, slot, status, _now):
+        scan = self.scans[day]
+        if scan["slot"] != slot or scan["status"] != "running":
+            raise AssertionError("scan completion requires the current slot")
+        scan["status"] = status
 
 
 class MonitorTests(unittest.IsolatedAsyncioTestCase):
@@ -201,13 +257,17 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.encrypted_webhook = encrypt_webhook(PRIVATE_HOOK)
         self.store = FakeAccountStore(self.encrypted_webhook)
         self.loader = AsyncMock(return_value=matching_bars())
+        self.now = AFTER_CLOSE
+        sessions = tuple(matching_bars().index.date[-alerts.MINIMUM_BARS:])
+        self.session_loader = AsyncMock(return_value=sessions)
         self.transport = Mock(return_value=SimpleNamespace(status_code=204))
         self.notifier_factory = Mock(side_effect=lambda url: DiscordNotifier(url, transport=self.transport))
 
-    def monitor(self, *, config=None, clock=lambda: AFTER_CLOSE, notifier_factory=None):
+    def monitor(self, *, config=None, clock=None, notifier_factory=None):
         return alerts.ETFGoldenCrossMonitor(
             config if config is not None else self.config, self.store, self.loader,
-            notifier_factory if notifier_factory is not None else self.notifier_factory, clock=clock,
+            notifier_factory if notifier_factory is not None else self.notifier_factory,
+            clock=clock or (lambda: self.now), session_loader=self.session_loader,
         )
 
     def contents_are_private(self, output):
@@ -227,6 +287,8 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.monitor(config=settings, clock=lambda: when).run())["status"], status)
         self.store.get_account_user_id_by_email.assert_not_awaited()
         self.loader.assert_not_awaited()
+        self.session_loader.assert_not_awaited()
+        self.store.claim_etf_alert_scan.assert_not_awaited()
         self.transport.assert_not_called()
 
     async def test_matching_etf_uses_only_designated_accounts_encrypted_webhook_and_own_watchlist(self):
@@ -235,7 +297,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs(alerts.LOGGER, "INFO") as logs, redirect_stdout(stdout):
             result = await self.monitor(clock=lambda: AFTER_CLOSE.astimezone(timezone.utc)).run()
         self.assertEqual(result, {
-            "status": "partial", "checked": 2, "matched": 1, "sent": 1, "failed": 1, "suppressed": 0,
+            "status": "market_data_unavailable", "checked": 2, "matched": 1, "sent": 1, "failed": 1, "suppressed": 0,
         })
         self.contents_are_private(" ".join(logs.output) + stdout.getvalue() + str(result))
         self.store.get_account_user_id_by_email.assert_awaited_once_with(ACCOUNT_EMAIL)
@@ -259,14 +321,106 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(detail, embeds[0]["description"])
         self.contents_are_private(str(request["json"]))
 
+        self.now += timedelta(minutes=30)
+        self.loader.reset_mock(side_effect=True)
+        self.loader.return_value = matching_bars().assign(Close=100, High=101, Low=99)
+        restarted = self.monitor()
+        self.assertEqual(await restarted.status(), {"status": "market_data_unavailable", "market_date": str(MARKET_DATE)})
+        self.assertEqual(await restarted.run(), {
+            "status": "completed_delivered", "checked": 2, "matched": 0, "sent": 0, "failed": 0, "suppressed": 1,
+        })
+        self.loader.assert_awaited_once_with("0050.TW")
+        self.transport.assert_called_once()
+
     async def test_unavailable_history_fails_and_stale_history_skips_discord(self):
         self.loader.side_effect = [pd.DataFrame(), matching_bars().iloc[:-1]]
         with self.assertLogs(alerts.LOGGER, "WARNING") as logs:
             result = await self.monitor().run()
         self.assertIn("history_unavailable", logs.output[0])
         self.assertEqual(result, {
-            "status": "partial", "checked": 2, "matched": 0, "sent": 0, "failed": 1, "suppressed": 0,
+            "status": "market_data_unavailable", "checked": 2, "matched": 0, "sent": 0, "failed": 2, "suppressed": 0,
         })
+        self.store.claim_account_volume_event.assert_not_awaited()
+        self.transport.assert_not_called()
+
+    async def test_status_distinguishes_closed_unknown_gap_and_valid_no_signal(self):
+        monitor = self.monitor()
+        self.assertEqual(await monitor.status(), {"status": "pending", "market_date": str(MARKET_DATE)})
+        self.session_loader.return_value = ()
+        self.assertEqual((await monitor.run())["status"], "market_closed")
+        self.assertEqual((await self.monitor().status())["status"], "market_closed")
+        self.store.get_account_user_id_by_email.assert_not_awaited()
+        self.loader.assert_not_awaited()
+        self.transport.assert_not_called()
+
+        self.store.scans.clear()
+        self.session_loader.side_effect = TimeoutError(f"fixture {PRIVATE_HOOK}")
+        with self.assertLogs(alerts.LOGGER, "INFO") as captured:
+            self.assertEqual((await monitor.run())["status"], "market_data_unavailable")
+        self.contents_are_private(" ".join(captured.output))
+        self.loader.assert_not_awaited()
+
+        self.now += timedelta(minutes=30)
+        self.session_loader.side_effect = None
+        self.session_loader.return_value = tuple(matching_bars().index.date[-alerts.MINIMUM_BARS:])
+        self.loader.return_value = matching_bars().drop(index=matching_bars().index[-4])
+        self.assertEqual((await monitor.run())["status"], "market_data_unavailable")
+
+        self.now += timedelta(minutes=30)
+        self.loader.return_value = matching_bars().assign(Close=100, High=101, Low=99)
+        result = await self.monitor().run()
+        self.assertEqual((result["status"], result["checked"], result["sent"]), ("completed_no_signal", 2, 0))
+        self.store.claim_account_volume_event.assert_not_awaited()
+        self.transport.assert_not_called()
+
+    async def test_claimed_delivery_is_retryable_and_final_slot_is_not_run_twice(self):
+        self.config = alerts.ETFAlertConfig.from_env({**FAKE_ENV, "ETF_ALERT_TICKERS": "0050.TW"})
+        key = (ACCOUNT_ID, "etf-golden-cross:0050.TW", str(MARKET_DATE))
+        self.store.events[key] = "claimed"
+        self.now += timedelta(hours=1)
+        result = await self.monitor().run()
+        self.assertEqual((result["status"], result["matched"], result["sent"]), ("delivery_in_progress", 1, 0))
+        self.transport.assert_not_called()
+        self.now = AFTER_CLOSE.replace(hour=23, minute=59)
+        self.assertEqual((await self.monitor().run())["status"], "delivery_in_progress")
+        self.loader.assert_awaited_once_with("0050.TW")
+        self.assertEqual(self.store.claim_etf_alert_scan.await_args.args[1], 2)
+
+    async def test_revised_non_crossing_quote_does_not_close_a_claimed_delivery(self):
+        self.config = alerts.ETFAlertConfig.from_env({**FAKE_ENV, "ETF_ALERT_TICKERS": "0050.TW"})
+        day = str(MARKET_DATE)
+        key = (ACCOUNT_ID, "etf-golden-cross:0050.TW", day)
+        self.store.events[key] = "claimed"
+        self.store.event_leases[key] = AFTER_CLOSE
+        self.loader.return_value = matching_bars().assign(Close=100, High=101, Low=99)
+        self.now += timedelta(minutes=30)
+        result = await self.monitor().run()
+        self.assertEqual((result["status"], result["matched"], result["sent"]), ("delivery_in_progress", 0, 0))
+        self.assertEqual(self.store.scans[day]["status"], "delivery_in_progress")
+        self.store.claim_account_volume_event.assert_not_awaited()
+        self.transport.assert_not_called()
+
+        self.loader.return_value = matching_bars()
+        self.now += timedelta(minutes=30)
+        result = await self.monitor().run()
+        self.assertEqual((result["status"], result["sent"]), ("completed_delivered", 1))
+        self.assertEqual(self.store.events[key], "sent")
+        self.assertEqual(self.store.event_leases[key], self.now)
+        self.store.claim_account_volume_event.assert_awaited_once_with(*key, self.now)
+        self.transport.assert_called_once()
+
+    async def test_rollover_before_delivery_prevents_sending_yesterdays_signal(self):
+        self.config = alerts.ETFAlertConfig.from_env({**FAKE_ENV, "ETF_ALERT_TICKERS": "0050.TW"})
+        self.now = AFTER_CLOSE.replace(hour=23, minute=59)
+
+        async def delayed(_ticker):
+            self.now += timedelta(minutes=1)
+            return matching_bars()
+
+        self.loader.side_effect = delayed
+        result = await self.monitor().run()
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(self.store.scans[str(MARKET_DATE)]["status"], "interrupted")
         self.store.claim_account_volume_event.assert_not_awaited()
         self.transport.assert_not_called()
 
@@ -279,6 +433,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
             ("missing encryption key", "webhook_unavailable"),
         ):
             with self.subTest(case=case):
+                self.store.scans.clear()
                 lookup = self.store.get_account_user_id_by_email
                 settings = self.store.get_account_volume_settings
                 lookup.reset_mock(side_effect=True, return_value=True)
@@ -328,14 +483,17 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         first = asyncio.create_task(self.monitor(notifier_factory=notifier_factory).run())
         try:
             await asyncio.wait_for(entered.wait(), timeout=2)
-            during = await self.monitor(notifier_factory=notifier_factory).run()
-            self.assertEqual(during["suppressed"], 1)
+            other_worker = self.monitor(notifier_factory=notifier_factory)
+            during = await other_worker.run()
+            self.assertEqual(during["status"], "running")
+            self.assertEqual((await other_worker.status())["status"], "running")
         finally:
             released.set()
             sent = await asyncio.wait_for(first, timeout=2)
         repeated = await self.monitor(notifier_factory=notifier_factory).run()
         self.assertEqual(sent["sent"], 1)
-        self.assertEqual(repeated["suppressed"], 1)
+        self.assertEqual(repeated["status"], "completed_delivered")
+        self.assertEqual(repeated["checked"], 0)
         notifier_factory.return_value.send_alert.assert_awaited_once()
         self.assertEqual(self.store.events, {volume_key: "sent", etf_key: "sent"})
         self.assertTrue(all(call.args[:3] == etf_key for call in self.store.claim_account_volume_event.await_args_list))
@@ -344,11 +502,15 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.config = alerts.ETFAlertConfig.from_env({**FAKE_ENV, "ETF_ALERT_TICKERS": "0050.TW"})
         self.transport.side_effect = [SimpleNamespace(status_code=503), SimpleNamespace(status_code=204)]
         monitor = self.monitor()
-        self.assertEqual((await monitor.run())["failed"], 1)
+        self.assertEqual((await monitor.run())["status"], "delivery_failed")
         self.assertEqual(list(self.store.events.values()), ["failed"])
-        self.assertEqual((await monitor.run())["sent"], 1)
+        self.assertEqual((await monitor.run())["status"], "delivery_failed")
+        self.transport.assert_called_once()
+        self.now += timedelta(minutes=30)
+        self.assertEqual((await self.monitor().run())["sent"], 1)
         self.assertEqual(list(self.store.events.values()), ["sent"])
-        self.assertEqual((await monitor.run())["suppressed"], 1)
+        self.now += timedelta(minutes=30)
+        self.assertEqual((await self.monitor().run())["status"], "completed_delivered")
         self.assertEqual(self.transport.call_count, 2)
 
     async def test_claim_failure_fails_closed_before_transport(self):
@@ -389,7 +551,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_shot_scan_propagates_failure_and_closes_market_provider(self):
         close = AsyncMock()
-        monitor = Mock(run=AsyncMock(side_effect=[{"status": "partial"}, {"status": "success"}]))
+        monitor = Mock(run=AsyncMock(side_effect=[{"status": "market_data_unavailable"}, {"status": "completed_delivered"}]))
         with (
             patch("database.Database", return_value=self.store),
             patch.object(alerts, "ETFGoldenCrossMonitor", return_value=monitor),
@@ -430,17 +592,56 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
                 job_runner.stop.assert_awaited_once()
                 scheduled = [
                     call for call in job_runner.schedule_daily.call_args_list
-                    if call.args[0] == "daily_etf_golden_cross"
+                    if call.args[0].startswith("daily_etf_golden_cross_")
                 ]
-                self.assertEqual(len(scheduled), int(config.ready))
+                self.assertEqual(len(scheduled), 3 if config.ready else 0)
                 if config.ready:
-                    self.assertIs(scheduled[0].args[2], monitor.run)
-                    self.assertEqual(scheduled[0].kwargs, {
-                        "hour": 20, "minute": 30, "timezone_name": "Asia/Taipei",
-                    })
+                    for slot, (call, (hour, minute)) in enumerate(zip(scheduled, ((20, 30), (21, 0), (21, 30)))):
+                        self.assertEqual(call.args[0], f"daily_etf_golden_cross_{slot}")
+                        self.assertIs(call.args[2], monitor.run)
+                        self.assertEqual(call.kwargs, {"hour": hour, "minute": minute, "timezone_name": "Asia/Taipei"})
                 self.assertEqual(job_runner.run_high_priority.await_count, int(config.ready and after_close))
                 if config.ready and after_close:
                     self.assertIs(job_runner.run_high_priority.await_args.args[1], monitor.run)
                 self.assertEqual(job_runner.run_background.await_count, int(config.ready and not after_close))
                 if config.ready and not after_close:
                     self.assertIs(job_runner.run_background.await_args.args[1], monitor.check_destination)
+
+    async def test_etf_status_endpoint_is_read_only_separate_from_liveness(self):
+        import main
+
+        store = FakeAccountStore("fixture-ciphertext")
+        store.scans[str(MARKET_DATE)] = {"status": "delivery_in_progress", "private_notes": PRIVATE_HOOK}
+        monitor = alerts.ETFGoldenCrossMonitor(alerts.ETFAlertConfig.from_env(FAKE_ENV), store, clock=lambda: AFTER_CLOSE)
+        with patch.object(main, "etf_alert_monitor", monitor):
+            response = await main.etf_alert_status()
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(json.loads(response.body), {"status": "delivery_in_progress", "market_date": str(MARKET_DATE)})
+            store.get_etf_alert_scan_status.side_effect = RuntimeError(f"fixture: {PRIVATE_HOOK}")
+            response = await main.etf_alert_status()
+            self.assertEqual(json.loads(response.body), {"status": "store_unavailable", "market_date": str(MARKET_DATE)})
+            self.assertEqual(main.health()["status"], "ok")
+        store.claim_etf_alert_scan.assert_not_awaited()
+        store.get_account_user_id_by_email.assert_not_awaited()
+
+    async def test_health_exposes_only_a_valid_render_commit(self):
+        import main
+
+        for revision in ("", "deadbeef", "g" * 40, "A" * 41, PRIVATE_HOOK):
+            with self.subTest(valid=False, chars=len(revision)), patch.dict("os.environ", {"RENDER_GIT_COMMIT": revision}):
+                self.assertNotIn("deployment_sha", main.health())
+        with patch.dict("os.environ", {"RENDER_GIT_COMMIT": "F1" * 20}):
+            self.assertEqual(main.health()["deployment_sha"], "f1" * 20)
+
+    async def test_workflow_polls_dated_scan_result_for_three_taipei_slots(self):
+        workflow = Path(".github/workflows/etf-render-wake.yml").read_text(encoding="utf-8")
+        self.assertIn("cron: '30 12 * * 1-5'", workflow)
+        self.assertIn("cron: '0,30 13 * * 1-5'", workflow)
+        script = textwrap.dedent(workflow.split("run: |\n", 1)[1])
+        self.assertNotIn("/health", script)
+        self.assertIn("/api/etf-alerts/status", script)
+        self.assertIn(".[0].market_date == $day", script)
+        self.assertIn("completed_no_signal|completed_delivered|market_closed)", script)
+        self.assertIn("exit 1", script)
+        if shutil.which("bash"):
+            subprocess.run(["bash", "-n"], input=script, text=True, check=True, timeout=5)

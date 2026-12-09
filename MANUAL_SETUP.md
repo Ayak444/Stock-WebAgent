@@ -55,19 +55,19 @@
 
 台北時間 20:30 掃描當日未還原的收盤日線。兩個交叉須同一交易日發生，且當日 MACD(12,26,9) 與訊號線都低於零，前一根交易日線的 K 與 D 都低於 20。KD 使用 9 期與 1/3 平滑，Discord 通知附 ETF 代號、交易日、收盤價、MACD、訊號線、K、D 及 J（3K−2D）。行情先取 180 天，無資料時改取 60 天。行情仍需通過既有完整度檢查並取得至少 35 根日線。遇休市、行情日期落後或新上市標的資料不足會略過。
 
-平日 20:30 後重啟會補跑當天。成功發送後依帳號、ETF 與交易日去重。發送失敗時可在同日重試。若 Discord 已接受請求卻未回應，或接受後資料庫未寫入成功狀態，重試可能重複發送。
+先備份 Supabase，確認已套用成交量通知表的遷移，再執行 [`005_etf_alert_scan_runs`](migrations/005_etf_alert_scan_runs.sql)，之後部署程式。資料表只開放後端讀寫，保存每日掃描進度。平日台北時間 20:30 掃描，未完成時於 21:00、21:30 補跑。同日晚間重啟會補跑當時的時段。每個時段最多認領一次，且距上次認領至少 16 分鐘。完成後停止重掃，隔天重新開始。
+
+官方休市可記錄為 `market_closed`。個股行情、官方交易日資料或通知暫時無法取得時會記錄相應狀態，留待後續時段處理。已送達的帳號、ETF 與交易日保持去重。若 Discord 已接受請求卻未回應，或伺服器尚未將該次送達寫入資料庫，後續重試仍可能重複發送。
 
 在已配置的伺服器執行 `python -m etf_golden_cross_alerts --check` 可驗證指定帳號及 Webhook 的儲存與解密設定，指令不會聯絡 Discord。啟動時也會在 Render Logs 記錄此檢查結果。搜尋 `etf_golden_cross destination=ready` 可確認程式已讀到並驗證帳號的 Webhook 格式。若為 `account_unavailable`、`webhook_unavailable` 或 `store_unavailable`，請分別檢查網站登入 Email、帳號的 Webhook 與加密金鑰，或資料庫連線與權限。
 
-在平日 20:30 後可執行 `python -m etf_golden_cross_alerts` 手動掃描，符合條件時會送出 Discord 通知。若只要在本機以模擬行情、資料庫及 Discord 驗證功能，執行 `python scripts/quality_gate.py`。
+在平日 20:30 後可執行 `python -m etf_golden_cross_alerts` 處理尚未認領的時段，符合條件時會送出 Discord 通知。若只要在本機以模擬行情、資料庫及 Discord 驗證功能，執行 `python scripts/quality_gate.py`。
 
 ### 使用 Render Free 每日執行
 
-將本版部署到 Render Free，並把 [GitHub Actions workflow](.github/workflows/etf-render-wake.yml) 放到 GitHub 儲存庫的預設分支。確認儲存庫已啟用 Actions。此流程每天台北時間 20:30（UTC 12:30）呼叫公開的 `/health` 喚醒部署服務。在 Render 設定指定帳號，並在網站的成交量通知設定儲存 Webhook。
+將本版部署到 Render Free，並把 [GitHub Actions workflow](.github/workflows/etf-render-wake.yml) 放到 GitHub 儲存庫的預設分支。確認儲存庫已啟用 Actions。此流程在平日三個時段讀取 `/api/etf-alerts/status` 以喚醒服務並等待當天結果；也可從 GitHub **Actions → Verify Render ETF alert scan → Run workflow** 手動執行。
 
-服務已醒著時，由原有的 20:30 排程掃描。服務正在休眠時，喚醒後會在台北時間當天午夜前補跑，週末或無當日交易資料時會略過。可從 GitHub **Actions → Wake Render for ETF alerts → Run workflow** 在 20:30 後手動喚醒。服務本來就醒著時，手動執行 workflow 只會檢查健康狀態，若要重新掃描當日訊號可在已配置環境執行前述 Python 指令。
-
-Actions 成功表示正式服務的健康檢查通過。要確認掃描與 Discord 通知，請查 Render Logs 的 `etf_golden_cross` 執行摘要和指定頻道。GitHub 排程可能延遲或略過，公開儲存庫連續 60 天沒有活動時也會停用排程。
+Actions 會核對台北交易日。當天完整掃描後，`completed_no_signal` 代表未發現訊號，`completed_delivered` 代表符合條件的通知皆已記錄為送達，`market_closed` 代表確認休市。未取得這三種狀態會回報尚未確認，請檢查下一次排程或 Render Logs。`/health` 可用於檢查服務與部署 SHA；ETF 結果以專用狀態端點為準。GitHub 排程可能延遲或略過，公開儲存庫連續 60 天沒有活動時也會停用排程。
 
 ## 本次儀表板修正的部署與排錯
 
@@ -89,7 +89,15 @@ Actions 成功表示正式服務的健康檢查通過。要確認掃描與 Disco
 
 回測手續費率與賣出稅率在頁面以**百分比**填寫，例如 `0.1425` 表示 `0.1425%`；最低手續費以 NT$ 填寫。頁面接受 0–10% 的費率與 NT$0–100,000 的最低手續費，這是輸入防呆範圍，不代表法定稅率。預設一般股票示例為 `0.1425% / NT$20 / 0.3%`，股票型 ETF 通常為 `0.1%` 賣出稅率，仍請依商品實際規則調整。錯誤輸入可按「恢復預設成本」。來源：[TWSE ETF 交易規則](https://www.twse.com.tw/zh/products/securities/etf/overview/rules.html)。
 
-技術分析與回測伺服器計算上限 55 秒，頁面等待上限 65 秒；若服務剛從休眠啟動，仍可能需要使用者再按一次重新執行。寫入、登入與通知設定儲存不會在瀏覽器自動重送；分析歷史存檔是背景最佳努力，資料庫暫時不可用時行情仍可回傳。
+回測以台北時間 15:00 為當日收盤資料核對的起點。程式先用證交所年度休市表與已核對的臨時休市紀錄確認最新應完成的交易日，再以證交所或櫃買中心的逐月指數報告核對完整窗口與 30 個暖機交易日。Yahoo 的日期或行情通過核對才使用，否則改驗證對應交易所的個股日線。遇到指數發布延遲、個股停牌、新上市或行情缺漏，頁面會顯示無法驗證，避免以較早的資料填補窗口。每次回測的來源總預算為 45 秒；已核對的交易日可短期快取。
+
+技術分析與回測伺服器計算上限 55 秒，頁面等待上限 65 秒；若服務剛從休眠啟動，仍可能需要使用者再按一次重新執行。寫入、登入與通知設定儲存不會在瀏覽器自動重送。
+
+## 公開市場分析歷史
+
+`POST /analyze` 的結果只回給發出請求的用戶。`/history` 和 `/history/tickers` 讀取伺服器排程產生的市場摘要。部署後先備份 Supabase，再執行 [`004_market_analysis_history`](migrations/004_market_analysis_history.sql)，建立排程使用的資料表並移除公用角色對舊表的存取。新表建立前，公開歷史會回傳空清單，技術分析照常運作。
+
+舊表 `analysis_history` 可能含有舊版存入的個人損益和名稱。遷移保留原始資料，管理員可按資料保留政策另行處理。請一併檢查是否曾建立公開舊資料的 Supabase view、RPC 或自訂角色權限。
 
 ## 私人資料與模擬交易的分階段部署
 
@@ -109,3 +117,17 @@ Actions 成功表示正式服務的健康檢查通過。要確認掃描與 Disco
 總經報價缺少來源、有效價格或日期時顯示「—」；只有一筆有效價格時不推算漲跌。法人資料採 TWSE／TPEx 已公告單日買賣超，回應內單位為股，頁面除以 1,000 顯示張，並標示各市場交易日期；並非連續買超。分析只將與個股行情同日的法人資料納入評分。
 
 AI 摘要的 `generated_at` 是本次生成完成的台北時間，與來源新聞發布日期範圍分開顯示；輸入限最近 72 小時的有效日期新聞，較早新聞不得冒稱今日事件。這條摘要路徑未快取 LLM 結果，因此 `from_cache=false`；新聞來源限制仍適用。
+
+## 公開 AI 額度
+
+聊天每則最多 4,000 字；含搜尋上下文、新聞與系統提示的單次供應商輸入最多 16,000 字。所有付費 AI 路徑共用同一組額度。每個登入帳號或匿名來源在滾動 60 秒內可啟動 12 次 AI 工作、最多實際呼叫供應商 10 次。全站每滾動 60 秒可呼叫 24 次，每滾動 24 小時可呼叫 300 次。供應商呼叫失敗仍計入。快取命中與共用的情緒計算只計實際啟動的工作及供應商呼叫。
+
+直接 AI 功能達上限時回 HTTP 429 和 `Retry-After`。技術分析與選股會保留原有非 AI 結果。匿名來源採 Uvicorn 提供的 ASGI 連線位址。應用程式不解析使用者送入的轉送標頭。若部署在反向代理後，請只信任已知代理，並確認其會清理轉送標頭；多位訪客可能共用同一匿名額度。計數保存在單一程序記憶體，重啟後歸零。增加 worker 或服務副本前，請將額度移至共用儲存。
+
+## WebStock 子專案
+
+WebStock 使用自己的 PostgreSQL 資料庫。在該資料庫執行 [`WebStock/schema.sql`](WebStock/schema.sql)，安裝 `WebStock/backend/requirements.txt` 的依賴，並在伺服器設定 `DATABASE_URL` 和有效的 `CRON_SECRET`。舊版預設值無法啟用排程。從 `WebStock/backend` 啟動 `uvicorn main:app`，或執行 `python hydrate_data.py` 手動回填。根目錄 `render.yaml` 的主站部署不需要載入 WebStock。
+
+排程呼叫 `POST /api/cron/update` 與查詢 `GET /api/cron/jobs/{job_id}` 時，都須帶符合設定的 Bearer 驗證。啟動回 HTTP 202 和資料庫已保存的工作 UUID。查詢可看到 `PENDING`、`IN_PROGRESS`、`COMPLETED`、`PARTIAL` 或 `FAILED`。重複觸發會回同一個進行中的工作。伺服器重啟後，下一次觸發可繼續尚未開始的工作；已執行但超過 15 分鐘未更新的工作會標為失敗，再建立新的工作。
+
+每檔股票的日線與回測結果一併提交。空白、無效或過時的行情會讓該檔失敗，原有日線和回測結果繼續保留。從專案根目錄執行完整離線測試前，請安裝根目錄和 WebStock 兩份 requirements。

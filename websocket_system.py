@@ -186,15 +186,6 @@ class PriceStreamBroadcaster:
                 logger.error(f"推送循環出現錯誤: {e}")
                 await asyncio.sleep(interval)
     
-    async def push_analysis_result(self, ticker: str, analysis: dict):
-        """推送分析結果"""
-        message = {
-            "type": "analysis_result",
-            "ticker": ticker,
-            "data": analysis
-        }
-        await self.ws_manager.broadcast(message, room_id="analysis")
-    
     async def push_news_alert(self, ticker: str, news: dict):
         """推送新聞警報"""
         message = {

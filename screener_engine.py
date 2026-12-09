@@ -82,6 +82,7 @@ OPENAPI_CACHE = {
 }
 _openapi_initialized = False
 _openapi_lock = threading.Lock()
+_relation_lock = threading.Lock()
 
 def _init_openapi_cache():
     global _openapi_initialized
@@ -206,13 +207,18 @@ def _build_industry_peers(target_ticker: str, industry: str, limit: int = 9) -> 
                 
     return peers
 
-def ensure_relation_profile(ticker: str, ai_enricher=None):
+def _cached_relation(ticker: str):
     if ticker in RELATION_DB:
-        return
+        return RELATION_DB[ticker]
     code = ticker.split(".")[0]
-    for k in RELATION_DB.keys():
-        if k.split(".")[0] == code:
-            return
+    return next((relation for key, relation in RELATION_DB.items() if key.split(".")[0] == code), None)
+
+
+def ensure_relation_profile(ticker: str, ai_enricher=None):
+    with _relation_lock:
+        cached = _cached_relation(ticker)
+    if cached is not None:
+        return cached
 
     profile = _find_company_profile(ticker)
     p_ticker = profile["ticker"]
@@ -232,29 +238,46 @@ def ensure_relation_profile(ticker: str, ai_enricher=None):
         "related": peers[:8]
     }
 
-    if ai_enricher:
-        try:
-            ai_data = ai_enricher(p_ticker, name, industry)
-            if isinstance(ai_data, dict):
-                relation["name"] = ai_data.get("name") or relation["name"]
-                relation["group"] = ai_data.get("group") or relation["group"]
-                c = ai_data.get("concepts")
-                if isinstance(c, list) and c:
-                    relation["concepts"] = [str(x).strip() for x in c if str(x).strip()][:8]
-                r = ai_data.get("related")
-                if isinstance(r, list) and r:
-                    relation["related"] = [str(x).strip().upper() for x in r if str(x).strip()][:12]
-                sc = ai_data.get("supply_chain")
-                if isinstance(sc, dict):
-                    relation["supply_chain"] = {
-                        "upstream": [str(x).strip().upper() for x in sc.get("upstream", []) if str(x).strip()][:6],
-                        "midstream": [str(x).strip().upper() for x in sc.get("midstream", []) if str(x).strip()][:6] or [p_ticker],
-                        "downstream": [str(x).strip().upper() for x in sc.get("downstream", []) if str(x).strip()][:6]
-                    }
-        except Exception:
-            pass
+    # Local heuristics remain usable when enrichment is disabled or unavailable.
+    # Only a completed enrichment should suppress a future provider attempt.
+    if not ai_enricher:
+        return relation
+    try:
+        ai_data = ai_enricher(p_ticker, name, industry)
+        if not isinstance(ai_data, dict):
+            return relation
+        ai_name = ai_data.get("name")
+        if not isinstance(ai_name, str) or not ai_name.strip():
+            return relation
+        group = ai_data.get("group", "")
+        concepts = ai_data.get("concepts", [])
+        related = ai_data.get("related", [])
+        supply = ai_data.get("supply_chain", {})
+        if (not isinstance(group, str) or not isinstance(concepts, list) or not isinstance(related, list)
+                or not isinstance(supply, dict) or any(not isinstance(supply.get(stage, []), list)
+                    for stage in ("upstream", "midstream", "downstream"))):
+            return relation
 
-    RELATION_DB[p_ticker] = relation
+        enriched = {**relation, "name": ai_name.strip(), "group": group.strip() or relation["group"]}
+        if concepts:
+            enriched["concepts"] = [str(x).strip() for x in concepts if str(x).strip()][:8]
+        if related:
+            enriched["related"] = [str(x).strip().upper() for x in related if str(x).strip()][:12]
+        if "supply_chain" in ai_data:
+            enriched["supply_chain"] = {
+                stage: [str(x).strip().upper() for x in supply.get(stage, []) if str(x).strip()][:6]
+                for stage in ("upstream", "midstream", "downstream")
+            }
+            enriched["supply_chain"]["midstream"] = enriched["supply_chain"]["midstream"] or [p_ticker]
+    except Exception:
+        return relation
+
+    with _relation_lock:
+        cached = _cached_relation(ticker)
+        if cached is not None:
+            return cached
+        RELATION_DB[p_ticker] = enriched
+    return enriched
 
 def _normalize_ticker(raw: str) -> str:
     txt = (raw or "").strip().upper()
@@ -265,21 +288,6 @@ def _normalize_ticker(raw: str) -> str:
     if ".TW" in txt or ".TWO" in txt:
         return f"{base}.TWO" if ".TWO" in txt else f"{base}.TW"
     return f"{base}.TW"
-
-def _pick_relation(ticker: str) -> Dict:
-    if ticker in RELATION_DB:
-        return RELATION_DB[ticker]
-    code = ticker.split(".")[0]
-    for k, v in RELATION_DB.items():
-        if code in k:
-            return v
-    return {
-        "name": code,
-        "group": "未分類",
-        "concepts": ["待補充"],
-        "supply_chain": {"upstream": [], "midstream": [ticker], "downstream": []},
-        "related": []
-    }
 
 def _get_ticker_with_name(ticker: str) -> str:
     code = ticker.split('.')[0]
@@ -441,8 +449,7 @@ def analyze_related_stocks(target_inputs: List[str], filters: List[str], ai_enri
 
     for raw in target_inputs:
         ticker = _normalize_ticker(raw)
-        ensure_relation_profile(ticker, ai_enricher=ai_enricher)
-        relation = _pick_relation(ticker)
+        relation = ensure_relation_profile(ticker, ai_enricher=ai_enricher)
 
         related_universe = []
         related_universe.extend(relation.get("related", []))

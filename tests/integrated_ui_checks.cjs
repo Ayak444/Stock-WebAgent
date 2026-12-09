@@ -111,6 +111,8 @@ function harness() {
     + slice('const pageTitles = {', '// ============================\n// MOBILE SIDEBAR')
     + slice('async function loadVolumeSettings()', '// ============================\n// POSITIONS')
     + slice('async function logout()', 'function updateAuthUI()')
+    + slice('let portfolioLoadVersion = 0;', 'async function syncPositions()')
+    + slice('function hasStressQuote(', '// ============================\n// TECH ANALYSIS')
     + slice('function escapeRoutingText(', 'function renderTechTable(')
     + slice('function renderTechTable(', 'function sortTechTable(')
     + slice('function renderStockListHTML(', 'function insightNumber(')
@@ -135,6 +137,141 @@ const snapshot = (ticker = '6488.TWO') => ({status: 'partial', data: {
   news_attention: {available: true, articles: [{title: '<script>news</script>', link: 'javascript:bad', source: 'fixture', published: '2026-10-09'}], mention_count: 1, source_count: 1, source: 'RSS fixture', methodology: '72h'}
 }, warnings: [{code: 'fixture-limitation'}]});
 const candles = ticker => ({status: 'success', ticker, candles: [{time: 1700000000, open: 10, close: 11, low: 9, high: 12}], ma5: [], ma20: [], ma60: [], volumes: [{value: 1000, color: '#26a69a'}], macd: [], macd_signal: [], macd_hist: [], kd_k: [], kd_d: [], rsi: []});
+
+async function checkStressPortfolio() {
+  const {ctx, el, calls, toasts} = harness();
+  const modal = el('stress-history-modal');
+  ctx.openModal = id => el(id).classList.add('open');
+  ctx.closeModal = id => el(id).classList.remove('open');
+  const button = el('btn-stress');
+  const result = el('stress-result');
+  const history = el('stress-history-content');
+  const user = {id: 'synthetic-account-a'};
+  ctx.currentUser = user;
+  const holdings = [
+    {code: '2330.TW', type: '台股', cost: '80', shares: '1.25'},
+    {code: '6488.TWO', type: '台股', cost: '50', shares: '2.5'},
+  ];
+  ctx.positions = holdings;
+  const quotes = [{ticker: '2330.TW', price: 100}, {ticker: '6488.TWO', price: 44}];
+  for (const absent of [undefined, 0, -50, null, NaN, Infinity, '44']) {
+    const data = absent === undefined ? [quotes[0]] : [quotes[0], {...quotes[1], price: absent}];
+    ctx.response = () => ({status: 'success', data});
+    calls.length = 0;
+    await ctx.runStressTest();
+    assert.match(result.innerHTML, /可用行情 1 \/ 2/);
+    assert.match(result.innerHTML, /6488.TWO.*行情暫缺/s);
+    assert.doesNotMatch(result.innerHTML, /總未實現損益|-50\.00%/);
+    assert.deepEqual(calls.map(call => call.endpoint), ['/analyze']);
+    assert.equal(button.disabled, false);
+  }
+  for (const data of [[], [{...quotes[0], price: 0}, {...quotes[1], price: -1}]]) {
+    ctx.response = () => ({status: 'success', data});
+    calls.length = 0;
+    await ctx.runStressTest();
+    assert.match(result.innerHTML, /可用行情 0 \/ 2/);
+    assert.match(result.innerHTML, /總市值與損益暫缺/);
+    assert.equal((result.innerHTML.match(/行情暫缺/g) || []).length, 2);
+    assert.deepEqual(calls.map(call => call.endpoint), ['/analyze']);
+  }
+  const complete = {status: 'success', data: quotes, fx: 'fixture FX'};
+  ctx.response = endpoint => endpoint === '/analyze' ? complete : {status:'success'};
+  calls.length = 0;
+  await ctx.runStressTest();
+  assert.match(result.innerHTML, /可用行情 2 \/ 2/);
+  assert.match(result.innerHTML, /總未實現損益.*\+4\.44%/s);
+  assert.deepEqual(calls.map(call => call.endpoint), ['/analyze', '/stress_test/save']);
+  assert.ok(calls[0].body.targets.every(target => target.cost === 0 && target.shares === 0));
+  const saved = calls[1].body.result;
+  assert.equal(saved.total_cost, 225);
+  assert.equal(saved.total_value, 235);
+  assert.ok(Math.abs(saved.total_pl - 1000 / 225) < 1e-12);
+  assert.equal(saved.portfolio[0].shares, 1.25);
+  assert.equal(saved.portfolio[1].shares, 2.5);
+  assert.equal(saved.portfolio[1].pl, -12);
+  assert.equal(button.disabled, false);
+
+  ctx.currentUser = null;
+  calls.length = 0;
+  await ctx.runStressTest();
+  assert.deepEqual(calls.map(call => call.endpoint), ['/analyze']);
+  ctx.currentUser = user;
+  ctx.response = endpoint => endpoint === '/analyze' ? complete : Promise.reject(new Error('fixture save failure'));
+  await ctx.runStressTest();
+  assert.match(result.innerHTML, /\+4\.44%/);
+  assert.match(toasts.at(-1)[0], /儲存失敗/);
+  ctx.response = () => Promise.reject(new Error('fixture quote failure'));
+  await ctx.runStressTest();
+  assert.match(result.textContent, /暫時無法完成分析/);
+  assert.equal(button.disabled, false);
+
+  ctx.response = () => ({status: 'success', data: [{scenario: 'complete fixture', result: saved}, {
+    scenario: 'legacy incomplete fixture', result: {
+      ...saved, total_value: 112.5, total_pl: -50, portfolio: [saved.portfolio[0], {...saved.portfolio[1], price: 0}]
+    }
+  }]});
+  await ctx.fetchStressHistory();
+  assert.match(history.innerHTML, /complete fixture.*\+4\.44%/s);
+  assert.match(history.innerHTML, /legacy incomplete fixture.*總市值與損益無法核對.*損益暫缺/s);
+  assert.doesNotMatch(history.innerHTML, /-50\.00%/);
+  assert.ok(modal.classList.contains('open'));
+
+  const oldAnalysis = deferred(), oldHistory = deferred();
+  ctx.response = endpoint => {
+    if (endpoint === '/analyze') return oldAnalysis.promise;
+    if (endpoint === '/stress_test/history') return oldHistory.promise;
+    return {status: 'success'};
+  };
+  calls.length = 0;
+  const oldRun = ctx.runStressTest();
+  assert.equal(button.disabled, true);
+  await ctx.runStressTest();
+  const historyRun = ctx.fetchStressHistory();
+  await ctx.logout();
+  ctx.currentUser = {id: 'synthetic-account-b'};
+  oldAnalysis.resolve(complete);
+  oldHistory.resolve({status: 'success', data: [{scenario: 'old account fixture', result: saved}]});
+  await Promise.all([oldRun, historyRun]);
+  assert.equal(result.innerHTML, '');
+  assert.equal(history.innerHTML, '');
+  assert.equal(modal.classList.contains('open'), false);
+  assert.equal(button.disabled, false);
+  assert.equal(calls.filter(call => call.endpoint === '/analyze').length, 1);
+  assert.ok(!calls.some(call => call.endpoint === '/stress_test/save'));
+
+  const secondHoldings = [{code: '2330.TW', type: '台股', cost: 90, shares: 2.5}];
+  const oldPortfolio = deferred();
+  ctx.currentUser = user;
+  ctx.response = () => oldPortfolio.promise;
+  const loadFromOldAccount = ctx.loadPositionsFromServer();
+  ctx.currentUser = {id: 'synthetic-account-b'};
+  ctx.response = () => ({status: 'success', data: secondHoldings});
+  await ctx.loadPositionsFromServer();
+  oldPortfolio.resolve({status: 'success', data: holdings});
+  await loadFromOldAccount;
+  assert.deepEqual(ctx.positions, secondHoldings);
+
+  const olderLoad = deferred();
+  ctx.response = () => olderLoad.promise;
+  const loadSameAccount = ctx.loadPositionsFromServer();
+  const newerHoldings = [{...secondHoldings[0], shares: 3.5}];
+  ctx.response = () => ({status: 'success', data: newerHoldings});
+  await ctx.loadPositionsFromServer();
+  olderLoad.resolve({status: 'success', data: secondHoldings});
+  await loadSameAccount;
+  assert.deepEqual(ctx.positions, newerHoldings);
+
+  ctx.response = endpoint => endpoint === '/analyze' ? complete : {status: 'success'};
+  calls.length = 0;
+  await ctx.runStressTest();
+  assert.deepEqual(calls.map(call => call.endpoint), ['/analyze', '/stress_test/save']);
+  assert.equal(calls[0].body.targets.length, 1);
+  const currentSnapshot = calls[1].body.result.portfolio;
+  assert.equal(currentSnapshot.length, 1);
+  assert.equal(currentSnapshot[0].ticker, '2330.TW');
+  assert.equal(currentSnapshot[0].cost, 90);
+  assert.equal(currentSnapshot[0].shares, 3.5);
+}
 
 (async () => {
   // AC01/02/03/08/12: entry, routes, script ordering and original control contracts.
@@ -260,6 +397,8 @@ const candles = ticker => ({status: 'success', ticker, candles: [{time: 17000000
   oldBt.resolve(bt); await oldRun; assert.equal(el('backtest-result').textContent, reset); assert.equal(el('btn-backtest').disabled, false);
   ctx.response = () => ({status: 'error', message: '<img>'}); await ctx.runBacktest(); assert.match(el('backtest-result').innerHTML, /&lt;img&gt;/); assert.equal(el('btn-backtest').disabled, false);
 
+  await checkStressPortfolio();
+
   // AC09/10/11: actual notifications, saved GET state vs unsaved drafts, recovery and races.
   const n = harness(), nc = n.ctx, ne = n.el, nr = n.run;
   await nc.loadVolumeSettings(); assert.match(ne('volume-settings-state').textContent, /登入/); assert.equal(ne('volume-settings-form').style.display, 'none');
@@ -305,5 +444,5 @@ const candles = ticker => ({status: 'success', ticker, candles: [{time: 17000000
   n.document.modal = {querySelectorAll: () => [first, last], contains: node => [first, last].includes(node)};
   let prevented = 0; n.document.activeElement = last; n.emit({key: 'Tab', preventDefault: () => prevented++}); assert.equal(n.document.activeElement, first);
   n.emit({key: 'Tab', shiftKey: true, preventDefault: () => prevented++}); assert.equal(n.document.activeElement, last); assert.equal(prevented, 2);
-  console.log('Integrated UI AC01-12 offline checks passed: routes/About/focus, shared ticker/manual tools, snapshot/charts/analysis/chips/backtest races, saved notification drafts/recovery/account isolation.');
+  console.log('Integrated UI offline checks passed: routes/About/focus, tools and chart races, portfolio coverage/valuation/history, notification drafts/recovery/account isolation.');
 })().catch(error => {console.error(error); process.exitCode = 1;});

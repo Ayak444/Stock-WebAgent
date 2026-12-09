@@ -98,18 +98,11 @@ class DiscordNotifier:
             price = r.get('price', 0)
             score = r.get('score', 0)
             advice = r.get('advice', '')
-            pl = r.get('pl', 0)
             
             lines.append(f"**{name} ({ticker})**")
             lines.append(f"• 價格: `${price}`")
             lines.append(f"• 評分: `{score}`")
             lines.append(f"• 建議: **{advice}**")
-            pl_str = f"{pl:+.2f}%"
-            if pl > 0:
-                pl_str = f"📈 **{pl_str}**"
-            elif pl < 0:
-                pl_str = f"📉 **{pl_str}**"
-            lines.append(f"• 損益: {pl_str}")
             lines.append("")
             
         return "\n".join(lines)

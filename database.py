@@ -16,6 +16,8 @@ SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 PASSWORD_SCHEME = "pbkdf2_sha256"
 PASSWORD_ITERATIONS = 600_000
+MARKET_ANALYSIS_FIELDS = ("ticker", "name", "price", "score", "advice", "signals")
+MARKET_ANALYSIS_HISTORY_FIELDS = ("id", "created_at", *MARKET_ANALYSIS_FIELDS)
 logger = logging.getLogger(__name__)
 # HTTPX request URLs include private PostgREST filters. Use the safe store logs below.
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -279,21 +281,48 @@ class Database:
         except Exception as exc:
             raise RuntimeError("account_alert_store_unavailable") from exc
 
+    def get_account_volume_event_status(self, user_id: str, ticker: str, market_date: str) -> str | None:
+        rows = self._require_account_store().table("account_volume_alert_events").select(
+            "status"
+        ).eq("user_id", user_id).eq("ticker", ticker).eq("market_date", market_date).limit(1).execute().data
+        return rows[0]["status"] if rows else None
+
     def finish_account_volume_event(self, user_id: str, ticker: str, market_date: str,
-                                    status: str, now: datetime) -> None:
+                                    status: str, now: datetime, claimed_at: datetime | None = None) -> None:
         if status not in {"sent", "failed"}:
             raise ValueError("invalid_event_status")
         try:
-            result = self._require_account_store().table("account_volume_alert_events").update({
+            query = self._require_account_store().table("account_volume_alert_events").update({
                 "status": status, "sent_at": now.isoformat() if status == "sent" else None,
                 "updated_at": now.isoformat(),
             }).eq("user_id", user_id).eq("ticker", ticker).eq(
                 "market_date", market_date
-            ).eq("status", "claimed").execute()
+            ).eq("status", "claimed")
+            if claimed_at is not None:
+                query = query.eq("last_attempt_at", claimed_at.isoformat())
+            result = query.execute()
             if not result.data:
                 raise RuntimeError("event_claim_lost")
         except Exception as exc:
             raise RuntimeError("account_alert_store_unavailable") from exc
+
+    def claim_etf_alert_scan(self, market_date: str, slot: int, now: datetime) -> bool:
+        return self._require_account_store().rpc("claim_etf_alert_scan", {
+            "p_date": market_date, "p_slot": slot, "p_now": now.isoformat(),
+        }).execute().data is True
+
+    def get_etf_alert_scan_status(self, market_date: str) -> str | None:
+        rows = self._require_account_store().table("etf_alert_scan_runs").select("status").eq(
+            "market_date", market_date
+        ).limit(1).execute().data
+        return rows[0]["status"] if rows else None
+
+    def finish_etf_alert_scan(self, market_date: str, slot: int, status: str, now: datetime) -> None:
+        result = self._require_account_store().table("etf_alert_scan_runs").update({
+            "status": status, "updated_at": now.isoformat(),
+        }).eq("market_date", market_date).eq("slot", slot).eq("status", "running").execute()
+        if not result.data:
+            raise RuntimeError("etf_scan_lease_lost")
 
     def _require_holder_alert_store(self):
         if not self.supabase:
@@ -407,8 +436,10 @@ class Database:
         except Exception as exc:
             raise RuntimeError("holder_alert_store_unavailable") from exc
 
-    def save_analysis(self, results: list):
-        if not self.supabase: return
+    def save_market_analysis(self, results: list):
+        """Store market summaries from the server's scheduled analysis."""
+        if not self.supabase:
+            return
         records = []
         for r in results:
             records.append({
@@ -417,40 +448,43 @@ class Database:
                 "price": float(r.get('price', 0)),
                 "score": int(r.get('score', 0)),
                 "advice": r.get('advice', ''),
-                "pl_percent": float(r.get('pl', 0)),
                 "signals": r.get('signals', [])
             })
         if records:
             try:
-                self.supabase.table("analysis_history").insert(records).execute()
-            except Exception as e:
-                print(f"Save analysis error: {e}")
+                self.supabase.table("market_analysis_history").insert(records).execute()
+            except Exception:
+                logger.warning("market_analysis_history_write_unavailable")
 
     def get_history(self, ticker=None, limit=100):
-        if not self.supabase: return []
+        if not self.supabase:
+            return []
         try:
-            query = self.supabase.table("analysis_history").select("*").order("id", desc=True)
+            columns = ",".join(MARKET_ANALYSIS_HISTORY_FIELDS)
+            query = self.supabase.table("market_analysis_history").select(columns).order("id", desc=True)
             if ticker:
                 query = query.eq("ticker", ticker)
             res = query.limit(limit).execute()
-            return res.data
-        except Exception as e:
-            print(f"Get history error: {e}")
+            return [{field: row[field] for field in MARKET_ANALYSIS_HISTORY_FIELDS if field in row}
+                    for row in (res.data or [])]
+        except Exception:
+            logger.warning("market_analysis_history_read_unavailable")
             return []
 
     def get_all_tickers(self):
-        if not self.supabase: return []
+        if not self.supabase:
+            return []
         try:
-            res = self.supabase.table("analysis_history").select("ticker, name").execute()
+            res = self.supabase.table("market_analysis_history").select("ticker,name").execute()
             seen = set()
             result = []
-            for r in res.data:
+            for r in res.data or []:
                 if r['ticker'] not in seen:
                     seen.add(r['ticker'])
                     result.append({"ticker": r['ticker'], "name": r['name']})
             return result
-        except Exception as e:
-            print(f"Get tickers error: {e}")
+        except Exception:
+            logger.warning("market_analysis_tickers_read_unavailable")
             return []
 
     def save_news_analysis(self, item: dict):
@@ -641,8 +675,8 @@ class Database:
             res = self.supabase.table("corporate_reports").select("content").text_search("content", query).limit(limit).execute()
             if res.data:
                 return [r["content"] for r in res.data]
-        except Exception as e:
-            print(f"RAG Search Error: {e}")
+        except Exception:
+            logger.warning("corporate_reports_unavailable")
         return []
 
     def save_backtest_results(self, records: list):

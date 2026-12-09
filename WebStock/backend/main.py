@@ -1,15 +1,17 @@
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Header
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import psycopg2
-from psycopg2.extras import RealDictCursor
+import hmac
 import os
-from dotenv import load_dotenv
+from contextlib import closing
+from uuid import UUID
 
-# Load env
-load_dotenv()
-DATABASE_URL = os.getenv("DATABASE_URL")
-CRON_SECRET = os.getenv("CRON_SECRET", "default-secret-key")
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+if __package__:
+    from .hydrate_data import connect_database, database_transaction
+    from .hydration_jobs import enqueue_hydration, get_hydration_job, run_daily_hydration_task
+else:
+    from hydrate_data import connect_database, database_transaction
+    from hydration_jobs import enqueue_hydration, get_hydration_job, run_daily_hydration_task
 
 app = FastAPI(title="Nexus Quant API")
 
@@ -22,11 +24,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Helper function for DB connection
 def get_db_connection():
-    if not DATABASE_URL:
-        raise Exception("DATABASE_URL is not set")
-    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+    return connect_database()
+
+
+def _require_cron_authorization(authorization):
+    secret = os.getenv("CRON_SECRET", "")
+    if not secret.strip() or secret.strip() == "default-secret-key":
+        raise HTTPException(status_code=503, detail="Cron authentication is not configured")
+    expected = f"Bearer {secret}".encode("utf-8")
+    supplied = (authorization or "").encode("utf-8")
+    if not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized cron request",
+                            headers={"WWW-Authenticate": "Bearer"})
 
 @app.get("/")
 def read_root():
@@ -36,8 +46,7 @@ def read_root():
 def get_stocks_list():
     """Fetch list of tracked stocks with their latest basic info and backtest summary."""
     try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
+        with closing(get_db_connection()) as conn, database_transaction(conn) as cur:
             cur.execute("""
                 SELECT 
                     s.symbol, 
@@ -49,17 +58,15 @@ def get_stocks_list():
                 ORDER BY s.symbol
             """)
             stocks = cur.fetchall()
-        conn.close()
         return {"data": stocks}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Stock data is temporarily unavailable") from None
 
 @app.get("/api/stocks/{symbol}")
 def get_stock_data(symbol: str):
     """Fetch historical daily quotes and indicator data for a specific stock."""
     try:
-        conn = get_db_connection()
-        with conn.cursor() as cur:
+        with closing(get_db_connection()) as conn, database_transaction(conn, read_snapshot=True) as cur:
             # Get latest 100 days for charting
             cur.execute("""
                 SELECT date, open_price as open, high_price as high, low_price as low, close_price as close, volume
@@ -79,34 +86,34 @@ def get_stock_data(symbol: str):
             """, (symbol.upper(),))
             backtest = cur.fetchone()
             
-        conn.close()
         return {
             "symbol": symbol.upper(),
             "quotes": quotes,
             "backtest": backtest
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Stock data is temporarily unavailable") from None
 
-# Background Task Mock
-def run_daily_hydration_task():
-    print("Background Task: Running daily data hydration...")
-    # In reality, this would import hydrate_data.main() and run it,
-    # and update job_status table.
-    import time
-    time.sleep(5)
-    print("Background Task: Hydration complete.")
 
-@app.post("/api/cron/update")
-def trigger_daily_update(background_tasks: BackgroundTasks, authorization: str = Header(None)):
-    """Triggered by Render Cron Job daily."""
-    if authorization != f"Bearer {CRON_SECRET}":
-        raise HTTPException(status_code=401, detail="Unauthorized cron trigger")
-    
-    # 1. (Optional) Insert 'pending' status into job_status table here
-    
-    # 2. Add heavy task to background to prevent Render timeout
-    background_tasks.add_task(run_daily_hydration_task)
-    
-    # 3. Immediately return 200 OK
-    return {"status": "Update process started in background", "job_id": "mock-uuid-1234"}
+@app.post("/api/cron/update", status_code=202)
+def trigger_daily_update(background_tasks: BackgroundTasks, authorization: str | None = Header(None)):
+    _require_cron_authorization(authorization)
+    try:
+        job_id, status = enqueue_hydration(get_db_connection)
+    except Exception:
+        raise HTTPException(status_code=503, detail="Hydration job storage is temporarily unavailable") from None
+    if status == "PENDING":
+        background_tasks.add_task(run_daily_hydration_task, job_id, get_db_connection)
+    return {"job_id": job_id, "status": status}
+
+
+@app.get("/api/cron/jobs/{job_id}")
+def hydration_job_status(job_id: UUID, authorization: str | None = Header(None)):
+    _require_cron_authorization(authorization)
+    try:
+        job = get_hydration_job(get_db_connection, str(job_id))
+    except Exception:
+        raise HTTPException(status_code=503, detail="Hydration job storage is temporarily unavailable") from None
+    if job is None:
+        raise HTTPException(status_code=404, detail="Hydration job not found")
+    return job

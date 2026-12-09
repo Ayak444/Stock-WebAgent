@@ -4,7 +4,10 @@ from datetime import datetime, timedelta, timezone
 import time
 import re
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
+from backtest_market import (BACKTEST_WORKERS, BacktestHistoryError, official_stock_month,
+                             verified_backtest_sessions)
 from market_provenance import macro_quote, unavailable_quote, institutional_provider
 
 # 台灣時區 UTC+8
@@ -14,8 +17,8 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 }
 
-# Each supported backtest window includes 30 warmup bars. Yahoo is one bounded
-# request; the official fallback uses at most 24 distinct months / six workers.
+# Each supported backtest window includes 30 warmup bars. Calendar and fallback
+# reports are monthly and share a single deadline and bounded worker pool.
 BACKTEST_HISTORY_PLAN = {
     60: ('6mo', 6),
     120: ('1y', 9),
@@ -23,13 +26,14 @@ BACKTEST_HISTORY_PLAN = {
     395: ('2y', 24),
 }
 BACKTEST_MAX_RESPONSE_BYTES = 500_000
-BACKTEST_MAX_SOURCE_SECONDS = 20  # 4s Yahoo + four 4s official waves
+BACKTEST_MAX_SOURCE_SECONDS = 45
+BACKTEST_OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 
 
 def _bounded_json_get(url: str):
     """Bound each history request by bytes and wall time, including slow streams."""
     started = time.monotonic()
-    response = requests.get(url, headers=HEADERS, timeout=(1, 1.5), stream=True)
+    response = requests.get(url, headers=HEADERS, timeout=(1, 1.5), stream=True, allow_redirects=False)
     try:
         chunks = bytearray()
         # One-byte chunks ensure a trickling server cannot defer the deadline
@@ -46,35 +50,59 @@ def _bounded_json_get(url: str):
         if callable(close):
             close()
 
+
+def _yahoo_backtest_history(ticker, history_range):
+    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}?range={history_range}&interval=1d"
+    result = _bounded_json_get(url)["chart"]["result"][0]
+    quote = result["indicators"]["quote"][0]
+    index = pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_convert(TW_TZ).tz_localize(None).normalize()
+    frame = pd.DataFrame({field: quote[field.lower()] for field in BACKTEST_OHLCV}, index=index)
+    return frame.rename_axis("Date")
+
+
+def _complete_backtest_window(frame, sessions, source, market, now):
+    expected = pd.DatetimeIndex(sessions, name="Date")
+    today = pd.Timestamp(now.date())
+    if frame.empty or frame.index.hasnans or (frame.index > today).any():
+        return None
+    cutoff = today if now.hour >= 15 else today - pd.Timedelta(days=1)
+    window = frame.loc[(frame.index >= expected[0]) & (frame.index <= cutoff)].sort_index()
+    if not window.index.equals(expected):
+        return None
+
+    values = window[BACKTEST_OHLCV].apply(pd.to_numeric, errors="coerce")
+    prices = values[["Open", "High", "Low", "Close"]]
+    volume = values["Volume"]
+    if (values.isna().any().any() or not values.map(math.isfinite).all().all()
+            or (prices < 0.01).any().any() or (prices > 1_000_000_000).any().any()
+            or (volume < 0).any() or (volume > 1_000_000_000_000_000).any()
+            or (prices["Low"] > prices[["Open", "Close"]].min(axis=1)).any()
+            or (prices["High"] < prices[["Open", "Close"]].max(axis=1)).any()):
+        return None
+
+    values.attrs["route"] = {
+        "source": source, "asof": sessions[-1].isoformat(), "price_basis": "unadjusted_daily",
+        "session_calendar": "tpex_index" if market == "TWO" else "twse_index",
+    }
+    return values
+
+
 class DataProvider:
     @staticmethod
-    def get_backtest_history(ticker: str, required_bars: int) -> pd.DataFrame:
+    def get_backtest_history(ticker: str, required_bars: int, *, now=None) -> pd.DataFrame:
         if required_bars not in BACKTEST_HISTORY_PLAN:
-            raise ValueError('unsupported backtest window')
-        history_range, months = BACKTEST_HISTORY_PLAN[required_bars]
-        yahoo = pd.DataFrame()
-        try:
-            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}?range={history_range}&interval=1d"
-            result = _bounded_json_get(url)['chart']['result'][0]
-            quote = result['indicators']['quote'][0]
-            yahoo = pd.DataFrame({
-                'Date': pd.to_datetime(result['timestamp'], unit='s'),
-                'Open': quote['open'], 'High': quote['high'], 'Low': quote['low'],
-                'Close': quote['close'], 'Volume': quote['volume'],
-            }).dropna().set_index('Date').sort_index()
-            if len(yahoo) >= required_bars:
-                yahoo.attrs['route'] = {
-                    'source': 'yahoo', 'asof': yahoo.index[-1].date().isoformat(),
-                    'price_basis': 'unadjusted_daily',
-                }
-                return yahoo
-        except Exception:
-            pass
-
-        stock_id = ticker.split('.')[0]
-        fetch_month = DataProvider._fetch_tpex_month if ticker.upper().endswith('.TWO') else DataProvider._fetch_twse_month
-        first_month = pd.Timestamp.now(tz=TW_TZ).replace(day=1)
-        targets = [(first_month - pd.DateOffset(months=i)).to_pydatetime() for i in range(months)]
+            raise ValueError("unsupported backtest window")
+        match = re.fullmatch(r"([0-9][A-Z0-9]{3,9})(?:\.(TW|TWO))?", ticker.strip().upper())
+        if not match:
+            raise BacktestHistoryError("invalid_ticker")
+        stock_id, market = match.groups()
+        market = market or "TW"
+        symbol = f"{stock_id}.{market}"
+        history_range, month_limit = BACKTEST_HISTORY_PLAN[required_bars]
+        now = now or datetime.now(TW_TZ)
+        now = now.astimezone(TW_TZ) if now.tzinfo else now.replace(tzinfo=TW_TZ)
+        deadline = time.monotonic() + BACKTEST_MAX_SOURCE_SECONDS
+        fetch_month = DataProvider._fetch_tpex_month if market == "TWO" else DataProvider._fetch_twse_month
 
         def load_month(target):
             try:
@@ -82,28 +110,38 @@ class DataProvider:
             except Exception:
                 return []
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            month_rows = list(pool.map(load_month, targets))
-        rows = [row for group in month_rows for row in group]
-        official = pd.DataFrame()
-        if rows:
-            official = pd.DataFrame(rows, columns=['Date', 'Open', 'High', 'Low', 'Close', 'Volume'])
-            official['Date'] = pd.to_datetime(official['Date'])
-            official = official.drop_duplicates('Date').sort_values('Date').set_index('Date')
-            official.attrs['route'] = {
-                'source': 'tpex' if ticker.upper().endswith('.TWO') else 'twse',
-                'asof': official.index[-1].date().isoformat(),
-                'price_basis': 'unadjusted_daily',
-            }
-        if len(official) >= required_bars:
-            return official
-        if len(yahoo) > len(official):
-            yahoo.attrs['route'] = {
-                'source': 'yahoo', 'asof': yahoo.index[-1].date().isoformat(),
-                'price_basis': 'unadjusted_daily',
-            }
-            return yahoo
-        return official
+        pool = ThreadPoolExecutor(max_workers=BACKTEST_WORKERS)
+        try:
+            yahoo = pool.submit(_yahoo_backtest_history, symbol, history_range)
+            try:
+                sessions = verified_backtest_sessions(_bounded_json_get, pool, market, now,
+                                                      required_bars, month_limit, deadline)
+            except Exception:
+                raise BacktestHistoryError("calendar_unverified") from None
+            try:
+                candidate = _complete_backtest_window(yahoo.result(max(0, deadline - time.monotonic())),
+                                                      sessions, "yahoo", market, now)
+                if candidate is not None:
+                    return candidate
+            except Exception:
+                pass
+
+            months = list(dict.fromkeys(day.replace(day=1) for day in reversed(sessions)))
+            try:
+                month_rows = pool.map(load_month, months, timeout=max(0, deadline - time.monotonic()))
+                rows = [row for group in month_rows for row in group]
+                official = pd.DataFrame(rows, columns=["Date", *BACKTEST_OHLCV])
+                official["Date"] = pd.to_datetime(official["Date"])
+                candidate = _complete_backtest_window(official.set_index("Date"), sessions,
+                                                      "tpex" if market == "TWO" else "twse",
+                                                      market, now)
+            except Exception:
+                candidate = None
+            if candidate is not None:
+                return candidate
+            raise BacktestHistoryError("session_data_unverified")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     @staticmethod
     def is_market_open():
@@ -210,13 +248,12 @@ class DataProvider:
 
     @staticmethod
     def _fetch_twse_month(stock_id: str, date_obj: datetime, timeout=10, bounded=False):
+        if bounded:
+            return official_stock_month(_bounded_json_get, "TW", stock_id, date_obj)
         date_str = date_obj.strftime("%Y%m") + "01"
         url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={date_str}&stockNo={stock_id}"
-        if bounded:
-            data = _bounded_json_get(url)
-        else:
-            r = requests.get(url, headers=HEADERS, timeout=timeout)
-            data = r.json()
+        r = requests.get(url, headers=HEADERS, timeout=timeout)
+        data = r.json()
         if data.get("stat") != "OK":
             return []
 
@@ -238,15 +275,14 @@ class DataProvider:
 
     @staticmethod
     def _fetch_tpex_month(stock_id: str, date_obj: datetime, timeout=10, bounded=False):
+        if bounded:
+            return official_stock_month(_bounded_json_get, "TWO", stock_id, date_obj)
         roc_year = date_obj.year - 1911
         date_str = f"{roc_year}/{date_obj.strftime('%m')}"
         url = f"https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php?l=zh-tw&d={date_str}&stkno={stock_id}"
         try:
-            if bounded:
-                data = _bounded_json_get(url)
-            else:
-                r = requests.get(url, headers=HEADERS, timeout=timeout)
-                data = r.json()
+            r = requests.get(url, headers=HEADERS, timeout=timeout)
+            data = r.json()
         except Exception:
             return []
 
