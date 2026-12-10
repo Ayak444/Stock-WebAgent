@@ -122,7 +122,7 @@ def _index_days(load_json, market, month, latest):
     return completed
 
 
-def verified_backtest_sessions(load_json, pool, market, now, required, month_limit, deadline):
+def verified_backtest_sessions(load_json, pool, market, now, required, month_limit, deadline, *, since=None):
     latest = _most_recent_completed(load_json, pool, market, now, deadline)
     month = latest.replace(day=1)
     months = []
@@ -132,11 +132,19 @@ def verified_backtest_sessions(load_json, pool, market, now, required, month_lim
     sessions = []
     for start in range(0, len(months), BACKTEST_WORKERS):
         batch = months[start:start + BACKTEST_WORKERS]
-        for days in pool.map(lambda month: _index_days(load_json, market, month, latest),
-                             batch, timeout=_remaining(deadline)):
-            sessions.extend(reversed(days))
-            if len(sessions) >= required:
-                return tuple(reversed(sessions[:required]))
+        reports = pool.map(lambda month: _index_days(load_json, market, month, latest),
+                           batch, timeout=_remaining(deadline))
+        for month, days in zip(batch, reports):
+            if since is None:
+                sessions.extend(reversed(days))
+                if len(sessions) >= required:
+                    return tuple(reversed(sessions[:required]))
+            else:
+                sessions.extend(day for day in reversed(days) if day >= since)
+                if month <= since.replace(day=1):
+                    if len(sessions) >= required:
+                        return tuple(reversed(sessions))
+                    raise ValueError("market session history does not cover the requested period")
     raise ValueError("market session history does not cover the requested period")
 
 

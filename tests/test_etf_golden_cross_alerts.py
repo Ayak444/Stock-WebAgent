@@ -4,8 +4,10 @@ import asyncio
 import io
 import json
 import logging
+import os
 import shutil
 import subprocess
+import tempfile
 import textwrap
 import unittest
 from contextlib import redirect_stdout
@@ -13,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pandas as pd
 from cryptography.fernet import Fernet
@@ -47,10 +50,42 @@ def matching_bars(market_date=MARKET_DATE):
     )
     return pd.DataFrame({
         "Close": closes,
+        "Open": closes,
         "High": closes + 1,
         "Low": closes - 1,
         "Volume": 100,
     })
+
+
+def history_with_warmup():
+    recent = matching_bars()
+    earlier = pd.bdate_range(end=recent.index[0] - pd.Timedelta(days=1), periods=75)
+    seed = pd.DataFrame({"Open": 150, "High": 151, "Low": 149, "Close": 150, "Volume": 100}, index=earlier)
+    return pd.concat([seed, recent]).rename_axis("Date")
+
+
+def official_reports(ticker, frame):
+    symbol, market = ticker.split(".")
+
+    def load(url):
+        parsed = urlsplit(url)
+        args = parse_qs(parsed.query)
+        raw = args["date"][0].replace("/", "")
+        month = date.fromisoformat(f"{raw[:4]}-{raw[4:6]}-01")
+        rows = [[f"{stamp.year - 1911}/{stamp:%m/%d}", *(str(row[name]) for name in ("Open", "High", "Low", "Close")), "100"]
+                for stamp, row in frame.iterrows() if stamp.date().replace(day=1) == month]
+        if market == "TW":
+            assert parsed.netloc == "www.twse.com.tw" and args["stockNo"] == [symbol]
+            return {"date": raw, "stat": "OK", "title": f"{month.year - 1911}年{month:%m}月 {symbol} 測試標的 各日成交資訊",
+                    "fields": ["日期", "開盤價", "最高價", "最低價", "收盤價", "成交股數"],
+                    "total": len(rows), "data": rows}
+        assert parsed.netloc == "www.tpex.org.tw" and args["code"] == [symbol]
+        return {"date": raw, "stat": "ok", "code": symbol, "tables": [{
+            "date": raw, "title": "個股日成交資訊", "fields": ["日 期", "開盤", "最高", "最低", "收盤", "成交張數"],
+            "totalCount": len(rows), "data": rows,
+        }]}
+
+    return load
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -195,6 +230,85 @@ class SignalTests(unittest.TestCase):
                 self.assertIsNone(alerts.find_golden_cross(data, MARKET_DATE))
 
 
+class ProviderFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_stale_gapped_and_invalid_yahoo_use_the_correct_official_market(self):
+        bars = history_with_warmup()
+        sessions = tuple(bars.index.date)
+        cases = (
+            ("0050.TW", "TW", pd.DataFrame()),
+            ("0050.TW", "TW", bars.iloc[:-1]),
+            ("00937B.TWO", "TWO", bars.drop(index=bars.index[-4])),
+            ("00937B.TWO", "TWO", bars.assign(Low=0)),
+        )
+        for ticker, market, primary in cases:
+            with self.subTest(ticker=ticker, rows=len(primary)), \
+                 patch.object(alerts, "_yahoo_backtest_history", return_value=primary) as yahoo, \
+                 patch.object(alerts, "_bounded_json_get", side_effect=official_reports(ticker, bars)) as official, \
+                 self.assertLogs(alerts.LOGGER, "INFO") as captured:
+                signal = await alerts.load_etf_alert_signal(ticker, sessions, AFTER_CLOSE)
+            self.assertEqual(signal, alerts.find_golden_cross(bars, MARKET_DATE))
+            self.assertEqual(signal.close, 94)
+            yahoo.assert_called_once_with(ticker, "1y")
+            self.assertEqual(len({call.args[0] for call in official.call_args_list}), official.call_count)
+            self.assertEqual(official.call_count, len({day.replace(day=1) for day in sessions}))
+            self.assertIn(f"official_price_selected market={market} window=full", " ".join(captured.output))
+
+    async def test_full_official_window_preferred_to_short_yahoo_and_returns_real_no_signal(self):
+        ticker = "0050.TW"
+        bars = history_with_warmup()
+        recent_only = bars.loc[bars.index >= pd.Timestamp(MARKET_DATE - timedelta(days=60))]
+        full_no_cross = bars.assign(Open=100, High=101, Low=99, Close=100)
+        with patch.object(alerts, "_yahoo_backtest_history", return_value=recent_only), \
+             patch.object(alerts, "_bounded_json_get", side_effect=official_reports(ticker, full_no_cross)), \
+             self.assertLogs(alerts.LOGGER, "INFO") as captured:
+            signal = await alerts.load_etf_alert_signal(ticker, tuple(bars.index.date), AFTER_CLOSE)
+        self.assertIsNotNone(alerts.find_golden_cross(recent_only, MARKET_DATE))
+        self.assertIsNone(signal)
+        self.assertIn("official_price_selected market=TW window=full", " ".join(captured.output))
+
+    async def test_verified_recent_official_history_works_when_old_reports_are_missing(self):
+        ticker = "00937B.TWO"
+        bars = history_with_warmup()
+        cutoff = pd.Timestamp(MARKET_DATE - timedelta(days=60))
+        official = bars.loc[bars.index >= cutoff]
+        self.assertGreaterEqual(len(official), alerts.MINIMUM_BARS)
+        with patch.object(alerts, "_yahoo_backtest_history", return_value=bars.iloc[:-1]), \
+             patch.object(alerts, "_bounded_json_get", side_effect=official_reports(ticker, official)), \
+             self.assertLogs(alerts.LOGGER, "INFO") as captured:
+            signal = await alerts.load_etf_alert_signal(ticker, tuple(bars.index.date), AFTER_CLOSE)
+        self.assertIsNotNone(signal)
+        self.assertIn("official_price_selected market=TWO window=recent", " ".join(captured.output))
+
+    async def test_primary_complete_avoids_official_and_incomplete_both_remains_retryable(self):
+        ticker = "0050.TW"
+        bars = history_with_warmup()
+        sessions = tuple(bars.index.date)
+        with patch.object(alerts, "_yahoo_backtest_history", return_value=bars), \
+             patch.object(alerts, "official_stock_month") as official:
+            signal = await alerts.load_etf_alert_signal(ticker, sessions, AFTER_CLOSE)
+            self.assertIsNotNone(signal)
+            official.assert_not_called()
+
+        key = Fernet.generate_key().decode("ascii")
+        with patch.dict("os.environ", {"ALERT_WEBHOOK_ENCRYPTION_KEY": key}):
+            store = FakeAccountStore(encrypt_webhook(PRIVATE_HOOK))
+            config = alerts.ETFAlertConfig.from_env({**FAKE_ENV, "ETF_ALERT_TICKERS": ticker})
+            notifier = Mock()
+            monitor = alerts.ETFGoldenCrossMonitor(config, store, notifier_factory=notifier,
+                                                   clock=lambda: AFTER_CLOSE, session_loader=AsyncMock(return_value=sessions))
+            incomplete = bars.drop(index=bars.index[-7])
+            with patch.object(alerts, "_yahoo_backtest_history", return_value=incomplete), \
+                 patch.object(alerts, "_bounded_json_get", side_effect=RuntimeError(PRIVATE_HOOK)), \
+                 self.assertLogs(alerts.LOGGER, "INFO") as logs:
+                result = await monitor.run()
+            self.assertEqual(result["status"], "market_data_unavailable")
+            self.assertEqual((await monitor.status())["status"], "market_data_unavailable")
+            self.assertIn("official_price_unavailable market=TW window=recent", " ".join(logs.output))
+            self.assertNotIn(PRIVATE_HOOK, " ".join(logs.output))
+            store.claim_account_volume_event.assert_not_awaited()
+            notifier.assert_not_called()
+
+
 class FakeAccountStore:
     def __init__(self, encrypted_webhook):
         self.get_account_user_id_by_email = AsyncMock(return_value=ACCOUNT_ID)
@@ -265,10 +379,14 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
     def monitor(self, *, config=None, clock=None, notifier_factory=None):
         return alerts.ETFGoldenCrossMonitor(
-            config if config is not None else self.config, self.store, self.loader,
+            config if config is not None else self.config, self.store, self.load_fixture_signal,
             notifier_factory if notifier_factory is not None else self.notifier_factory,
             clock=clock or (lambda: self.now), session_loader=self.session_loader,
         )
+
+    async def load_fixture_signal(self, ticker, sessions, now):
+        frame = await self.loader(ticker)
+        return alerts._evaluate_golden_cross(frame, now.date(), sessions)
 
     def contents_are_private(self, output):
         for value in (ACCOUNT_EMAIL, ACCOUNT_ID, PRIVATE_HOOK, GLOBAL_HOOK, self.encrypted_webhook, self.key):
@@ -357,6 +475,7 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.session_loader.side_effect = TimeoutError(f"fixture {PRIVATE_HOOK}")
         with self.assertLogs(alerts.LOGGER, "INFO") as captured:
             self.assertEqual((await monitor.run())["status"], "market_data_unavailable")
+        self.assertIn("session_proof_unavailable", " ".join(captured.output))
         self.contents_are_private(" ".join(captured.output))
         self.loader.assert_not_awaited()
 
@@ -522,17 +641,6 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
         self.contents_are_private(" ".join(logs.output))
         self.notifier_factory.assert_not_called()
 
-    async def test_loader_falls_back_to_shorter_history_only_after_empty(self):
-        current = matching_bars()
-        provider = MagicMock(get_stock_history=AsyncMock(side_effect=[pd.DataFrame(), current, current]))
-        with patch("async_data_provider.get_async_provider", AsyncMock(return_value=provider)):
-            self.assertIs(await alerts.load_etf_alert_history("0050.TW"), current)
-            self.assertIs(await alerts.load_etf_alert_history("0050.TW"), current)
-        self.assertEqual(
-            [request.kwargs["days"] for request in provider.get_stock_history.await_args_list],
-            [180, 60, 180],
-        )
-
     async def test_one_shot_check_uses_real_readiness_path_and_never_sends(self):
         close = AsyncMock()
         with (
@@ -645,3 +753,54 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("exit 1", script)
         if shutil.which("bash"):
             subprocess.run(["bash", "-n"], input=script, text=True, check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq required for workflow shell replay")
+    async def test_workflow_replays_skip_success_unconfirmed_and_midnight(self):
+        workflow = Path(".github/workflows/etf-render-wake.yml").read_text(encoding="utf-8")
+        script = textwrap.dedent(workflow.split("run: |\n", 1)[1])
+        shim = r'''
+date() {
+  if [[ "$1" == '+%F %u %H %M %S' ]]; then
+    printf '%s\n' "$FIXTURE_CLOCK"
+  elif [[ -s "$FIXTURE_CALLS" && -n "$FIXTURE_ROLLOVER" ]]; then
+    printf '%s\n' "$FIXTURE_ROLLOVER"
+  else
+    printf '%s\n' "${FIXTURE_CLOCK%% *}"
+  fi
+}
+curl() {
+  while (( $# )); do
+    case "$1" in
+      --output) printf '%s\n' "$FIXTURE_RESPONSE" > "$2"; shift ;;
+      --max-time) printf '%s\n' "$2" >> "$FIXTURE_CALLS"; shift ;;
+    esac
+    shift
+  done
+}
+sleep() { SECONDS=3600; }
+'''
+        terminal = {"market_date": "2026-12-09", "status": "completed_delivered"}
+        cases = (
+            ("2026-12-09 3 09 00 00", terminal, "", 0, False, "check skipped"),
+            ("2026-12-12 6 20 30 00", terminal, "", 0, False, "check skipped"),
+            ("2026-12-09 3 20 30 00", terminal, "", 0, True, "completed_delivered"),
+            ("2026-12-09 3 20 30 00", {**terminal, "market_date": "2026-12-08"}, "", 1, True, "unconfirmed"),
+            ("2026-12-09 3 20 30 00", {**terminal, "status": "delivery_failed"}, "", 1, True, "delivery_failed"),
+            ("2026-12-09 3 23 59 55", terminal, "2026-12-10", 1, True, "unconfirmed"),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            shell_env = Path(temp) / "workflow-fixture.bash"
+            shell_env.write_text(shim, encoding="utf-8")
+            calls = Path(temp) / "curl.log"
+            for clock, payload, rollover, code, polled, output in cases:
+                with self.subTest(clock=clock, payload=payload, rollover=rollover):
+                    calls.write_text("")
+                    process = subprocess.run(["bash", "--noprofile", "--norc", "-c", script],
+                                             env={**os.environ, "BASH_ENV": str(shell_env), "FIXTURE_CLOCK": clock,
+                                                  "FIXTURE_RESPONSE": json.dumps(payload), "FIXTURE_ROLLOVER": rollover,
+                                                  "FIXTURE_CALLS": str(calls)}, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(process.returncode, code, process.stdout + process.stderr)
+                    self.assertIn(output, process.stdout + process.stderr)
+                    self.assertEqual(bool(calls.read_text().strip()), polled)
+                    if rollover:
+                        self.assertLessEqual(int(calls.read_text().strip()), 4)

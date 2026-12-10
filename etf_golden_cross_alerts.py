@@ -4,9 +4,9 @@ import asyncio
 import logging
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from email.errors import HeaderParseError
 from email.headerregistry import Address
 from time import monotonic
@@ -17,8 +17,8 @@ import pandas as pd
 
 from account_alert_security import decrypt_webhook
 from analyzer import TechnicalAnalyzer
-from backtest_market import BACKTEST_WORKERS, closed_market_day, verified_backtest_sessions
-from data_provider import _bounded_json_get
+from backtest_market import BACKTEST_WORKERS, closed_market_day, official_stock_month, verified_backtest_sessions
+from data_provider import BACKTEST_OHLCV, _bounded_json_get, _complete_backtest_window, _yahoo_backtest_history
 from holder_volume_alerts import _invoke
 from notifier import DiscordNotifier
 
@@ -181,8 +181,16 @@ def _etf_market_sessions(market, now):
         return ()
     pool = ThreadPoolExecutor(max_workers=BACKTEST_WORKERS)
     try:
-        days = verified_backtest_sessions(_bounded_json_get, pool, market, now,
-                                          MINIMUM_BARS, 4, monotonic() + 18)
+        deadline = monotonic() + 18
+        recent = verified_backtest_sessions(_bounded_json_get, pool, market, now, 1, 4, deadline,
+                                            since=now.date() - timedelta(days=RECENT_HISTORY_DAYS))
+        try:
+            days = verified_backtest_sessions(_bounded_json_get, pool, market, now, MINIMUM_BARS,
+                                              7, deadline, since=now.date() - timedelta(days=HISTORY_DAYS))
+        except Exception:
+            if len(recent) < MINIMUM_BARS:
+                raise
+            days = recent
         if days[-1] != now.date():
             raise ValueError("latest ETF session unavailable")
         return days
@@ -194,18 +202,75 @@ async def load_etf_market_sessions(market, now):
     return await asyncio.wait_for(asyncio.to_thread(_etf_market_sessions, market, now), timeout=24)
 
 
-async def load_etf_alert_history(ticker: str) -> pd.DataFrame:
-    from async_data_provider import get_async_provider
+def _official_etf_history(pool, ticker, sessions, deadline):
+    stock_id, market = ticker.rsplit(".", 1)
+    months = list(dict.fromkeys(day.replace(day=1) for day in reversed(sessions)))
 
-    provider = await get_async_provider()
-    history = await provider.get_stock_history(ticker, days=HISTORY_DAYS)
-    if history.empty:
-        history = await provider.get_stock_history(ticker, days=RECENT_HISTORY_DAYS)
-    return history
+    def load_month(month):
+        try:
+            return official_stock_month(_bounded_json_get, market, stock_id, month)
+        except Exception:
+            return []  # A missing old month can still allow the verified recent window.
+
+    batches = [pool.submit(load_month, month) for month in months]
+    completed, _ = wait(batches, timeout=max(0, deadline - monotonic()))
+    rows = [row for batch in batches if batch in completed for row in batch.result()]
+    frame = pd.DataFrame(rows, columns=["Date", *BACKTEST_OHLCV])
+    frame["Date"] = pd.to_datetime(frame["Date"])
+    return frame.set_index("Date")
+
+
+def _verified_etf_signal(frame, sessions, source, market, now):
+    window = _complete_backtest_window(frame, sessions, source, market, now)
+    if window is None:
+        raise ValueError("incomplete or invalid ETF quote window")
+    return _evaluate_golden_cross(window, now.date(), sessions)
+
+
+def _load_etf_alert_signal(ticker, sessions, now):
+    market = ticker.rsplit(".", 1)[1]
+    official_source = "tpex" if market == "TWO" else "twse"
+    deadline = monotonic() + 38
+    recent_start = now.date() - timedelta(days=RECENT_HISTORY_DAYS)
+    recent_sessions = tuple(day for day in sessions if day >= recent_start)
+    windows = [("full" if sessions != recent_sessions else "recent", sessions)]
+    if len(recent_sessions) >= MINIMUM_BARS and recent_sessions != sessions:
+        windows.append(("recent", recent_sessions))
+
+    pool = ThreadPoolExecutor(max_workers=BACKTEST_WORKERS)
+    try:
+        try:
+            primary = pool.submit(_yahoo_backtest_history, ticker, "1y").result(timeout=8)
+        except Exception:
+            primary = pd.DataFrame()
+        official = None
+        for horizon, days in windows:
+            try:
+                return _verified_etf_signal(primary, days, "yahoo", market, now)
+            except Exception:
+                LOGGER.info("etf_golden_cross primary_price_unavailable window=%s", horizon)
+            if official is None:
+                try:
+                    official = _official_etf_history(pool, ticker, sessions, deadline)
+                except Exception:
+                    official = pd.DataFrame()
+            try:
+                signal = _verified_etf_signal(official, days, official_source, market, now)
+                LOGGER.info("etf_golden_cross official_price_selected market=%s window=%s", market, horizon)
+                return signal
+            except Exception:
+                LOGGER.info("etf_golden_cross official_price_unavailable market=%s window=%s", market, horizon)
+        raise ValueError("ETF quote sources did not verify")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+async def load_etf_alert_signal(ticker, sessions, now):
+    return await asyncio.to_thread(_load_etf_alert_signal, ticker, sessions, now)
 
 
 class ETFGoldenCrossMonitor:
-    def __init__(self, config: ETFAlertConfig, store, market_loader=load_etf_alert_history,
+    def __init__(self, config: ETFAlertConfig, store, market_loader=load_etf_alert_signal,
                  notifier_factory=DiscordNotifier, *, clock=None, session_loader=load_etf_market_sessions):
         self.config = config
         self.store = store
@@ -343,11 +408,13 @@ class ETFGoldenCrossMonitor:
                 results["suppressed"] += 1
                 continue
 
+            if not isinstance(days, tuple) or len(days) < MINIMUM_BARS or days[-1] != now.date():
+                results["failed"] += 1
+                failures.add("market_data_unavailable")
+                LOGGER.warning("etf_golden_cross session_proof_unavailable market=%s", market)
+                continue
             try:
-                if not isinstance(days, tuple) or len(days) < MINIMUM_BARS or days[-1] != now.date():
-                    raise ValueError("unverified ETF sessions")
-                frame = await asyncio.wait_for(self.market_loader(ticker), timeout=45)
-                signal = _evaluate_golden_cross(frame, now.date(), days)
+                signal = await asyncio.wait_for(self.market_loader(ticker, days, now), timeout=45)
             except Exception:
                 results["failed"] += 1
                 failures.add("market_data_unavailable")

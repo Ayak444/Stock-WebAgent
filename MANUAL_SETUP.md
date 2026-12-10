@@ -53,7 +53,7 @@
 2. 在本機 `.env` 或 Render Environment 設定 `ETF_ALERT_DISCORD_ACCOUNT_EMAIL` 為該帳號的網站登入 Email。只有這個欄位未填時，才用舊的 `ETF_ALERT_EMAIL_TO` 查找帳號。請移除已停用的 `ETF_ALERT_EMAIL_FROM`、`ETF_ALERT_RESEND_API_KEY`，並在設定新欄位後移除舊的 `ETF_ALERT_EMAIL_TO`。
 3. 把 `ETF_ALERT_TICKERS` 設為要追蹤的台灣 ETF，例如 `0050.TW,00878.TW,00937B.TWO`，並將 `ETF_ALERT_ENABLED` 由預設的 `false` 改成 `true` 後重啟或重新部署。清單以逗號分隔、去重後最多 20 檔。純代號會加上 `.TW`，上櫃標的請填 `.TWO`。ETF 功能透過自己的開關與清單控制，並沿用指定帳號儲存的 Discord Webhook。
 
-台北時間 20:30 掃描當日未還原的收盤日線。兩個交叉須同一交易日發生，且當日 MACD(12,26,9) 與訊號線都低於零，前一根交易日線的 K 與 D 都低於 20。KD 使用 9 期與 1/3 平滑，Discord 通知附 ETF 代號、交易日、收盤價、MACD、訊號線、K、D 及 J（3K−2D）。行情先取 180 天，無資料時改取 60 天。行情仍需通過既有完整度檢查並取得至少 35 根日線。遇休市、行情日期落後或新上市標的資料不足會略過。
+台北時間 20:30 掃描當日未還原的收盤日線。兩個交叉須同一交易日發生，且當日 MACD(12,26,9) 與訊號線都低於零，前一根交易日線的 K 與 D 都低於 20。KD 使用 9 期與 1/3 平滑，Discord 通知附 ETF 代號、交易日、收盤價、MACD、訊號線、K、D 及 J（3K−2D）。優先以官方交易日核對近 180 天。Yahoo 的資料缺漏、過時或數值無效時，改用證交所或櫃買中心個別 ETF 的月報核對同一窗口。長窗口無法確認時，可使用近 60 天且至少有 35 根日線的完整窗口。遇到無法驗證的行情會待下一時段重試。
 
 先備份 Supabase，確認已套用成交量通知表的遷移，再執行 [`005_etf_alert_scan_runs`](migrations/005_etf_alert_scan_runs.sql)，之後部署程式。資料表只開放後端讀寫，保存每日掃描進度。平日台北時間 20:30 掃描，未完成時於 21:00、21:30 補跑。同日晚間重啟會補跑當時的時段。每個時段最多認領一次，且距上次認領至少 16 分鐘。完成後停止重掃，隔天重新開始。
 
@@ -65,7 +65,7 @@
 
 ### 使用 Render Free 每日執行
 
-將本版部署到 Render Free，並把 [GitHub Actions workflow](.github/workflows/etf-render-wake.yml) 放到 GitHub 儲存庫的預設分支。確認儲存庫已啟用 Actions。此流程在平日三個時段讀取 `/api/etf-alerts/status` 以喚醒服務並等待當天結果；也可從 GitHub **Actions → Verify Render ETF alert scan → Run workflow** 手動執行。
+將本版部署到 Render Free，並把 [GitHub Actions workflow](.github/workflows/etf-render-wake.yml) 放到 GitHub 儲存庫的預設分支。確認儲存庫已啟用 Actions。此流程在平日三個時段讀取 `/api/etf-alerts/status` 以喚醒服務並等待當天結果；也可從 GitHub **Actions → Verify Render ETF alert scan → Run workflow** 手動執行。台北時間平日 20:30 前或週末會直接略過，當天的查詢以午夜為限。
 
 Actions 會核對台北交易日。當天完整掃描後，`completed_no_signal` 代表未發現訊號，`completed_delivered` 代表符合條件的通知皆已記錄為送達，`market_closed` 代表確認休市。未取得這三種狀態會回報尚未確認，請檢查下一次排程或 Render Logs。`/health` 可用於檢查服務與部署 SHA；ETF 結果以專用狀態端點為準。GitHub 排程可能延遲或略過，公開儲存庫連續 60 天沒有活動時也會停用排程。
 

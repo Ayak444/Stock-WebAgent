@@ -16,16 +16,30 @@ jobs:
       - name: Wake Render and wait for today's ETF scan
         shell: bash
         run: |
+          read -r market_date weekday hour minute second <<< "$(TZ=Asia/Taipei date '+%F %u %H %M %S')"
+          local_seconds=$((10#$hour * 3600 + 10#$minute * 60 + 10#$second))
+          if (( weekday > 5 || local_seconds < 20 * 3600 + 30 * 60 )); then
+            printf 'ETF scan check skipped for %s. The Taipei scan window starts at 20:30 on weekdays.\n' "$market_date"
+            exit 0
+          fi
+
           response_file="$(mktemp)"
           trap 'rm -f -- "$response_file"' EXIT
-          market_date="$(TZ=Asia/Taipei date +%F)"
-          deadline=$((SECONDS + 900))
+          until_midnight=$((86399 - local_seconds))
+          poll_seconds=$((until_midnight < 900 ? until_midnight : 900))
+          deadline=$((SECONDS + poll_seconds))
           last_state=""
 
-          while (( SECONDS < deadline )); do
-            if curl --disable --fail --silent --proto '=https' --connect-timeout 5 --max-time 20 \
+          while (( SECONDS < deadline )) && [[ "$(TZ=Asia/Taipei date +%F)" == "$market_date" ]]; do
+            remaining=$((deadline - SECONDS))
+            request_seconds=$((remaining < 20 ? remaining : 20))
+            if (( request_seconds <= 0 )); then
+              break
+            fi
+            if curl --disable --fail --silent --proto '=https' --connect-timeout 5 --max-time "$request_seconds" \
               --output "$response_file" \
-              https://ayak4-trading-strategy-bot-l4oa.onrender.com/api/etf-alerts/status; then
+              https://ayak4-trading-strategy-bot-l4oa.onrender.com/api/etf-alerts/status &&
+              [[ "$(TZ=Asia/Taipei date +%F)" == "$market_date" ]]; then
               outcome=$(jq -rs --arg day "$market_date" '
                 if length == 1 and .[0].market_date == $day then
                   .[0].status | select(type == "string")
@@ -42,7 +56,10 @@ jobs:
               esac
             fi
 
-            sleep 15
+            remaining=$((deadline - SECONDS))
+            if (( remaining > 0 )); then
+              sleep "$((remaining < 15 ? remaining : 15))"
+            fi
           done
 
           printf 'ETF scan for %s remains unconfirmed (last state: %s). Check the next retry or service logs.\n' \
