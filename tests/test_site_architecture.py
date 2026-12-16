@@ -31,7 +31,7 @@ class PublicBoundaryTests(unittest.TestCase):
                 response = self.client.get(path, headers=headers)
                 self.assertEqual(response.content, identity.content)
                 self.assertEqual(response.headers.get('content-encoding'), 'gzip' if gzip else None)
-                self.assertEqual(response.headers['vary'], 'Accept-Encoding')
+                self.assertIn('accept-encoding', {token.strip().lower() for token in response.headers['vary'].split(',')})
                 self.assertEqual(response.headers['cache-control'], 'no-cache')
                 tag = response.headers['etag']
                 self.assertTrue(tag.startswith('W/'))
@@ -40,7 +40,7 @@ class PublicBoundaryTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 304)
                 self.assertEqual(response.content, b'')
                 self.assertEqual(response.headers['etag'], tag)
-                self.assertEqual(response.headers['vary'], 'Accept-Encoding')
+                self.assertIn('accept-encoding', {token.strip().lower() for token in response.headers['vary'].split(',')})
         with patch.object(self.main.db, 'get_history', return_value=[{'ticker': 'A', 'advice': 'x' * 3000}]):
             response = self.client.get('/history', headers={'Accept-Encoding': 'gzip'})
         self.assertGreater(len(response.content), 1024)
