@@ -112,7 +112,7 @@ class AsyncDataProvider:
             url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d"
             data = await self._get_json(url, timeout=8)
             
-            return macro_quote(data)
+            return macro_quote(data, expected_symbol=symbol)
         except Exception as e:
             print(f"獲取 {symbol} 失敗: {e}")
         

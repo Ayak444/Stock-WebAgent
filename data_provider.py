@@ -164,7 +164,7 @@ class DataProvider:
                 url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d"
                 r = requests.get(url, headers=HEADERS, timeout=5)
                 data = r.json()
-                result[name] = macro_quote(data)
+                result[name] = macro_quote(data, expected_symbol=symbol)
                 continue
             except Exception:
                 pass

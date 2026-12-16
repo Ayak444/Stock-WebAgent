@@ -185,6 +185,112 @@ class PrivateEndpointTests(unittest.TestCase):
         self.assertNotIn(PRIVATE, str(result))
 
 
+class MacroIndexTests(unittest.IsolatedAsyncioTestCase):
+    # Yahoo chart samples from 2026-12-16. All fixture timestamps are UTC.
+    cases = (
+        ('^TWII', '台灣加權', 'Asia/Taipei', 28800, 1, '05:33:25', 36102.05859375, 36866.52, 764.46, 2.12),
+        ('^N225', '日經 225', 'Asia/Tokyo', 32400, 0, '06:45:03', 58198.2109375, 58033.11, -165.10, -0.28),
+        ('^KS11', '韓國綜合', 'Asia/Seoul', 32400, 0, '11:05:40', 5010.0400390625, 5039.69, 29.65, 0.59),
+    )
+
+    def setUp(self):
+        self.now = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+        clock = self.enterContext(patch('market_provenance.datetime', wraps=datetime))
+        clock.now.return_value = self.now
+
+    @staticmethod
+    def chart(case):
+        symbol, _, zone, offset, hour, clock, previous, price, *_ = case
+        bar = int(datetime(2026, 12, 16, hour, tzinfo=timezone.utc).timestamp())
+        stamp = int(datetime.fromisoformat('2026-12-16T' + clock + '+00:00').timestamp())
+        return {'meta': {'symbol': symbol, 'instrumentType': 'INDEX', 'dataGranularity': '1d',
+                         'exchangeTimezoneName': zone, 'gmtoffset': offset,
+                         'regularMarketTime': stamp, 'regularMarketPrice': price},
+                'timestamp': [bar - 86400, bar],
+                'indicators': {'quote': [{'close': [previous, None]}]}}
+
+    @staticmethod
+    def parse(chart, symbol='^TWII'):
+        return macro_quote({'chart': {'result': [chart]}}, expected_symbol=symbol)
+
+    async def test_null_close_uses_same_session_quote_in_both_providers(self):
+        from async_data_provider import AsyncDataProvider
+        from data_provider import DataProvider
+
+        for case in self.cases:
+            symbol, name, _, _, _, clock, _, price, change, pct = case
+            expected = {'available': True, 'price': price, 'change': change, 'pct_change': pct,
+                        'reason': None, 'source': 'Yahoo Finance 一般交易時段報價',
+                        'as_of': '2026-12-16T' + clock + '+00:00'}
+            payload = {'chart': {'result': [self.chart(case)]}}
+            with self.subTest(symbol=symbol), patch('data_provider.requests.get') as get:
+                # Every request receives this payload. Only the requested symbol may use it.
+                get.return_value.json.return_value = payload
+                quotes = DataProvider.get_macro_indices()
+                self.assertEqual(quotes[name], expected)
+                self.assertEqual(sum(row['available'] for row in quotes.values()), 1)
+                provider = SimpleNamespace(_get_json=AsyncMock(return_value=payload))
+                self.assertEqual(await AsyncDataProvider._fetch_macro_symbol(provider, symbol, name), expected)
+                mismatch = await AsyncDataProvider._fetch_macro_symbol(provider, '^GSPC', 'S&P 500')
+                self.assertFalse(mismatch['available'])
+
+    def test_daily_close_precedence_and_explicit_null_only(self):
+        chart = self.chart(self.cases[0])
+        closes = chart['indicators']['quote'][0]['close']
+        closes[-1] = 36200
+        result = self.parse(chart)
+        self.assertEqual(result['price'], 36200)
+        self.assertEqual(result['source'], 'Yahoo Finance daily chart')
+        self.assertEqual(result['as_of'], '2026-12-16T01:00:00+00:00')
+        for invalid in (0, -1, 'bad', float('nan'), float('inf')):
+            closes[-1] = invalid
+            self.assertFalse(self.parse(chart)['available'])
+
+    def test_untrusted_metadata_never_replaces_missing_close(self):
+        chart = self.chart(self.cases[0])
+        self.assertFalse(self.parse(chart, None)['available'])
+        self.assertFalse(self.parse(chart, '^KS11')['available'])
+        for field, values in {
+            'symbol': ['^N225'], 'instrumentType': ['EQUITY'], 'dataGranularity': ['1h'],
+            'gmtoffset': [None, 32400], 'exchangeTimezoneName': ['Asia/Seoul'],
+            'regularMarketPrice': [None, 0, -1, True, float('inf'), float('nan')],
+            'regularMarketTime': [None, chart['timestamp'][-1] - 1, self.now.timestamp() + 1],
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    row = self.chart(self.cases[0])
+                    row['meta'][field] = value
+                    self.assertFalse(self.parse(row)['available'])
+        chart['meta']['symbol'] = '^OTHER'
+        self.assertFalse(self.parse(chart, '^OTHER')['available'])
+        chart = self.chart(self.cases[0])
+        chart['timestamp'].pop(0)
+        self.assertFalse(self.parse(chart)['available'])
+
+    def test_reject_stale_quotes_and_local_midnight_crossing(self):
+        chart = self.chart(self.cases[0])
+        chart['timestamp'][-1] -= 11 * 86400
+        chart['meta']['regularMarketTime'] -= 11 * 86400
+        self.assertFalse(self.parse(chart)['available'])
+        # Same UTC date, but Taipei moves from 23:59 to 00:01.
+        chart['timestamp'][-1] = datetime(2026, 12, 15, 15, 59, tzinfo=timezone.utc).timestamp()
+        chart['meta']['regularMarketTime'] = chart['timestamp'][-1] + 120
+        self.assertFalse(self.parse(chart)['available'])
+
+    def test_change_requires_a_valid_previous_exchange_day(self):
+        chart = self.chart(self.cases[0])
+        bar = chart['timestamp'][-1]
+        for stamp, close in ((bar - 7200, 36100), (bar + 1, 36100), (bar - 86400, None)):
+            # The first case is an earlier UTC date but the same trading day in Taipei.
+            chart['timestamp'][0] = stamp
+            chart['indicators']['quote'][0]['close'][0] = close
+            quote = self.parse(chart)
+            self.assertEqual(quote['price'], 36866.52)
+            self.assertEqual(quote['reason'], 'previous_quote_unavailable')
+            self.assertIsNone(quote['change'])
+            self.assertIsNone(quote['pct_change'])
+
+
 class ProvenanceTests(unittest.IsolatedAsyncioTestCase):
     def test_macro_missing_invalid_stale_and_single_bar(self):
         now = time.time() - 60

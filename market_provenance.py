@@ -63,7 +63,49 @@ def unavailable_quote(reason="source_unavailable"):
             "reason": reason, "source": "Yahoo Finance daily chart", "as_of": None}
 
 
-def macro_quote(payload):
+# These three exchanges have fixed UTC offsets and may publish a quote
+# before filling in the final daily close. Do not infer one for other markets.
+_INDEX_EXCHANGES = {
+    "^TWII": ("Asia/Taipei", 28800),
+    "^N225": ("Asia/Tokyo", 32400),
+    "^KS11": ("Asia/Seoul", 32400),
+}
+
+
+def _positive_quote_number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def _regular_index_quote(meta, expected_symbol, timestamps, closes, now):
+    exchange = _INDEX_EXCHANGES.get(expected_symbol)
+    if not exchange or not isinstance(meta, dict):
+        return None
+    zone, offset = exchange
+    if (meta.get("symbol") != expected_symbol or meta.get("instrumentType") != "INDEX"
+            or meta.get("dataGranularity") != "1d" or meta.get("gmtoffset") != offset
+            or meta.get("exchangeTimezoneName", zone) != zone):
+        return None
+    price = meta.get("regularMarketPrice")
+    ts = meta.get("regularMarketTime")
+    bar_ts = timestamps[-1]
+    if not all(_positive_quote_number(value) for value in (price, ts, bar_ts)):
+        return None
+    if not bar_ts <= ts <= now:
+        return None
+    exchange_tz = timezone(timedelta(seconds=offset))
+    day = datetime.fromtimestamp(ts, exchange_tz).date()
+    if datetime.fromtimestamp(bar_ts, exchange_tz).date() != day:
+        return None
+    previous = None
+    if len(closes) > 1:
+        prior_ts = timestamps[-2]
+        if (_positive_quote_number(closes[-2]) and _positive_quote_number(prior_ts)
+                and prior_ts < bar_ts and datetime.fromtimestamp(prior_ts, exchange_tz).date() < day):
+            previous = closes[-2]
+    return price, ts, previous
+
+
+def macro_quote(payload, expected_symbol=None):
     try:
         chart = payload['chart']['result'][0]
         closes = chart['indicators']['quote'][0]['close']
@@ -72,18 +114,26 @@ def macro_quote(payload):
             return unavailable_quote("missing_quote")
         price = finite_number(closes[-1], positive=True)
         ts = finite_number(timestamps[-1], positive=True)
-        if price is None or ts is None:
+        if ts is None or (price is None and closes[-1] is not None):
             return unavailable_quote("invalid_quote")
         now = datetime.now(timezone.utc).timestamp()
         if not 0 <= now - ts <= 10 * 86400:
             return unavailable_quote("stale_or_future_quote")
-        previous = finite_number(closes[-2], positive=True) if len(closes) > 1 else None
+        if closes[-1] is None:
+            fallback = _regular_index_quote(chart.get("meta"), expected_symbol, timestamps, closes, now)
+            if fallback is None:
+                return unavailable_quote("invalid_quote")
+            price, ts, previous = fallback
+            source = "Yahoo Finance 一般交易時段報價"
+        else:
+            previous = finite_number(closes[-2], positive=True) if len(closes) > 1 else None
+            source = "Yahoo Finance daily chart"
         change = price - previous if previous is not None else None
         return {"available": True, "price": round(price,2),
                 "change": round(change,2) if change is not None else None,
                 "pct_change": round(change / previous * 100,2) if previous else None,
                 "reason": None if previous else "previous_quote_unavailable",
-                "source": "Yahoo Finance daily chart",
+                "source": source,
                 "as_of": datetime.fromtimestamp(ts, timezone.utc).isoformat()}
     except (TypeError, ValueError, KeyError, IndexError, OverflowError):
         return unavailable_quote("invalid_response")
