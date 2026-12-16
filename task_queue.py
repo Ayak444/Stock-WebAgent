@@ -74,6 +74,8 @@ class TaskQueue:
     
     async def initialize(self):
         """初始化隊列"""
+        if self.running:
+            return
         self.queue = asyncio.PriorityQueue()
         self.running = True
         
@@ -87,11 +89,18 @@ class TaskQueue:
     async def shutdown(self):
         """關閉隊列"""
         self.running = False
-        
-        # 等待所有工作進程完成
+        # Wake idle workers without interrupting jobs already running.
         for worker in self.workers:
-            await worker
-        
+            self.queue.put_nowait((float("-inf"), None))
+        await asyncio.gather(*self.workers, return_exceptions=True)
+        self.workers.clear()
+        # Jobs left in this ephemeral queue cannot execute on a later start.
+        while self.queue and not self.queue.empty():
+            _, task_id = self.queue.get_nowait()
+            if task_id is not None:
+                await self.cancel_task(task_id)
+            self.queue.task_done()
+
         logger.info("任務隊列已關閉")
     
     async def submit(self, name: str, handler: Callable, 
@@ -139,7 +148,11 @@ class TaskQueue:
                 except asyncio.TimeoutError:
                     continue
                 
+                if task_id is None:
+                    self.queue.task_done()
+                    break
                 if task_id not in self.tasks:
+                    self.queue.task_done()
                     continue
                 
                 task = self.tasks[task_id]
@@ -253,6 +266,8 @@ class ScheduledTaskManager:
         """
         安排每日定時任務
         """
+        if task_id in self.scheduled_tasks:
+            self.cancel_scheduled_task(task_id)
         self.task_definitions[task_id] = {
             "name": name,
             "handler": handler,
@@ -306,6 +321,13 @@ class ScheduledTaskManager:
                 priority=2  # 定時任務優先級較高
             )
     
+    async def shutdown(self):
+        tasks = list(self.scheduled_tasks.values())
+        for task_id in list(self.scheduled_tasks):
+            self.cancel_scheduled_task(task_id)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def cancel_scheduled_task(self, task_id: str):
         """取消定時任務"""
         if task_id in self.scheduled_tasks:
@@ -331,6 +353,8 @@ class AsyncJobRunner:
     
     async def stop(self):
         """停止隊列系統"""
+        # Stop recurring producers before shutting down their workers.
+        await self.scheduler.shutdown()
         await self.queue.shutdown()
     
     async def run_background(self, name: str, handler: Callable,

@@ -6,7 +6,8 @@ from analyzer import TechnicalAnalyzer
 class StrategyEngine:
     @staticmethod
     def evaluate(ticker: str, df: pd.DataFrame, chip: dict = None,
-                 fx_status: int = 0, cost: float = 0, shares: int = 0):
+                 fx_status: int = 0, cost: float = 0, shares: int = 0,
+                 *, indicators_ready: bool = False):
         """
         綜合評估股票
         回傳: {score, advice, signals, exit_note, stop_loss, valuation, pl_percent}
@@ -17,7 +18,8 @@ class StrategyEngine:
                 "exit_note": "-", "stop_loss": 0, "valuation": "無數據", "pl_percent": 0
             }
 
-        df = TechnicalAnalyzer.calculate_indicators(df)
+        if not indicators_ready:
+            df = TechnicalAnalyzer.calculate_indicators(df)
         last = df.iloc[-1]
         price = float(last['Close'])
 

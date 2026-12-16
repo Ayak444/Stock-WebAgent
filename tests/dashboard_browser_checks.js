@@ -1,14 +1,9 @@
 // Exercise the real browser helpers with a fake DOM and no network.
-const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert/strict');
-const html = fs.readFileSync('static/index.html', 'utf8');
-for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-  new vm.Script(match[1]);
-}
-const api = html.slice(html.indexOf('async function apiCall('), html.indexOf('// TOAST SYSTEM'));
-const wrapper = html.slice(html.indexOf('const originalApiCall'), html.indexOf('// 初始化完成後自動訂閱'));
-const costs = html.slice(html.indexOf('function readBacktestCosts()'), html.indexOf('async function runBacktest()'));
+const {scripts, slice} = require('./site_assets.cjs');
+const api = slice('async function apiCall(', '// TOAST SYSTEM');
+const costs = scripts.get('backtest.js');
 const values = {'backtest-commission': '0.1425', 'backtest-min-commission': '20', 'backtest-sell-tax': '0.3'};
 let calls = 0;
 const context = {API_BASE: '', AbortSignal, document: {getElementById: id => ({value: values[id]})},
@@ -18,7 +13,7 @@ const context = {API_BASE: '', AbortSignal, document: {getElementById: id => ({v
   }};
 context.window = context;
 vm.createContext(context);
-vm.runInContext(api + wrapper + costs, context);
+vm.runInContext(api + costs, context);
 (async () => {
   assert.equal((await context.apiCall('/api/market-insights')).status, 'error');
   assert.equal(calls, 2);
@@ -39,9 +34,9 @@ vm.runInContext(api + wrapper + costs, context);
   assert.equal(context.readBacktestCosts().sell_tax_rate, 0.001);
 
   // Execute the source helpers and renderer, rather than copied implementations.
-  const calendarCode = html.slice(html.indexOf('function calendarReadableSourceUrl('), html.indexOf('// Quick Search'));
-  const escapeAndLinks = html.slice(html.indexOf('function escapeRoutingText('), html.indexOf('function renderTechTable('));
-  const safeUrlCode = html.slice(html.indexOf('function safeNewsUrl('), html.indexOf('async function fetchMarketInsights('));
+  const calendarCode = scripts.get('overview.js');
+  const escapeAndLinks = scripts.get('analysis.js');
+  const safeUrlCode = scripts.get('insights.js');
   const decodeAttribute = value => value.replace(/&(amp|lt|gt|quot|#39);/g,
     (_, entity) => ({amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'"})[entity]);
   const box = {

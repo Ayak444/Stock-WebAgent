@@ -226,9 +226,15 @@ class MonitorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BrowserAndMigrationTests(unittest.TestCase):
-    def test_external_content_is_text_or_escaped_and_links_are_filtered(self):
+    @staticmethod
+    def browser_scripts():
+        import re
         html = Path("static/index.html").read_text(encoding="utf-8")
-        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        files = re.findall(r'<script[^>]*src="/(static/[\w.-]+\.js)(?:\?[^"]*)?"', html)
+        return "\n".join(Path(name).read_text(encoding="utf-8") for name in files)
+
+    def test_external_content_is_text_or_escaped_and_links_are_filtered(self):
+        script = self.browser_scripts()
         ai = script.split("function renderHomeAI(", 1)[1].split("async function fetchWarData()", 1)[0]
         rss = script.split("async function fetchHomeNews()", 1)[1].split("\nasync function ", 1)[0]
         chat = script.split("function renderMarkdown(text)", 1)[1].split("\n}", 1)[0]
@@ -243,7 +249,7 @@ class BrowserAndMigrationTests(unittest.TestCase):
         self.assertNotIn("innerHTML +=", script)
 
     def test_browser_uses_server_session_and_handles_logout_failure(self):
-        html = Path("static/index.html").read_text(encoding="utf-8")
+        html = self.browser_scripts()
         self.assertIn("apiCall('/auth/me')", html)
         self.assertNotIn("localStorage.setItem('trade_user'", html)
         self.assertNotIn("localStorage.setItem('volume-webhook'", html)

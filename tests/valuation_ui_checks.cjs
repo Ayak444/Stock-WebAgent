@@ -2,8 +2,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const source = fs.readFileSync('static/workspace.js', 'utf8');
-const html = fs.readFileSync('static/index.html', 'utf8');
+const {html, scripts} = require('./site_assets.cjs');
+const source = scripts.get('workspace.js');
 const css = fs.readFileSync('static/workspace.css', 'utf8');
 const plain = x => JSON.parse(JSON.stringify(x));
 
@@ -76,10 +76,7 @@ function harness() {
     },
   };
   vm.createContext(ctx);
-  const start = html.indexOf('function escapeRoutingText(');
-  const end = html.indexOf('function renderTechTable(', start);
-  assert.ok(start >= 0 && end > start);
-  vm.runInContext(source + '\n' + html.slice(start, end), ctx);
+  vm.runInContext(source + '\n' + scripts.get('analysis.js'), ctx);
   const run = code => vm.runInContext(code, ctx);
   document.getElementById('valuation-mode').value = 'auto';
   ctx.initWorkspace();
@@ -137,7 +134,7 @@ function withScenarios(out) {
   assert.match(html, /data-page="valuation"/);
   assert.match(html, /id="page-valuation"/);
   assert.match(source, /\['valuation','價格檢視'\]/);
-  assert.match(html, /<script src="\/static\/workspace\.js\?v=price-inspector-20261026-2"><\/script>/);
+  assert.match(html, /<script defer src="\/static\/workspace\.js\?v=[\w.-]+"><\/script>/);
   assert.match(css, /@media[^\n]*600[^\n]*valuation-scenarios/);
   const page = html.slice(html.indexOf('id="page-valuation"'), html.indexOf('id="page-insights"'));
   assert.doesNotMatch(page, /DEMO|範例公司|意見雷達/);

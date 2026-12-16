@@ -420,7 +420,7 @@ class AIClientAndSummaryDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         for internal in ("GROQ_API_KEY", "MaiAgent", "Render", "migrations/"):
             self.assertNotIn(internal, result["message"])
         environment["NewsCrawler"].fetch_all.assert_not_called()
-        frontend = Path("static/index.html").read_text(encoding="utf-8")
+        frontend = Path("static/overview.js").read_text(encoding="utf-8")
         # AI errors still use plain text after the independent homepage loader refactor.
         handler = frontend.split("async function fetchWarData() {", 1)[1].split(
             "async function fetchHomeNews()", 1

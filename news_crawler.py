@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 import calendar
 from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Lock
 
 NEWS_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rss-feed")
 
@@ -23,6 +24,61 @@ RSS_SOURCES = {
     # 鉅亨網台股新聞 (如果原本的 API 失敗，可以考慮使用這個 RSS，但有時會被擋)
     # "cnyes_tw": {"name": "鉅亨網", "url": "https://news.cnyes.com/api/v3/news/category/tw_stock", "emoji": "🔔"}, 
 }
+
+
+# Share only in-progress reads. Callers decide how long to wait and how many
+# rows to use. Finished feeds are never retained here.
+_SHARED_RSS_LIMIT = 100
+_feed_lock = Lock()
+_feed_flights = {}
+
+
+def _submit_feed(key, timeout):
+    identity = (key, timeout)
+
+    def release(completed):
+        with _feed_lock:
+            if _feed_flights.get(identity) is completed:
+                del _feed_flights[identity]
+
+    with _feed_lock:
+        future = _feed_flights.get(identity)
+        if future is not None and not future.done():
+            return future
+        future = NEWS_EXECUTOR.submit(NewsCrawler.fetch_rss, key, _SHARED_RSS_LIMIT, timeout)
+        _feed_flights[identity] = future
+    # add_done_callback may run synchronously when work finished immediately.
+    future.add_done_callback(release)
+    return future
+
+
+def _article(entry, source_key, source_info):
+    # 處理時間格式
+    pub_time_str = ""
+    pub_ts = 0
+    if hasattr(entry, 'published_parsed') and entry.published_parsed:
+        # feedparser exposes published_parsed as a UTC time tuple.
+        # timegm keeps the epoch stable regardless of the host timezone.
+        pub_ts = calendar.timegm(entry.published_parsed)
+        pub_time_str = datetime.fromtimestamp(pub_ts, timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M 台北')
+
+    # 簡單清理 summary (移除 HTML 標籤)
+    raw_summary = entry.get('summary', '')
+    clean_summary = BeautifulSoup(raw_summary, "html.parser").get_text(separator=' ', strip=True) if raw_summary else ""
+
+    source = source_info["name"]
+    if source_key == "google_tw" and entry.get("source", {}).get("title"):
+        source = f'{entry["source"]["title"]}（Google 新聞彙整）'
+    return {
+        "source": source,
+        "emoji": source_info["emoji"],
+        "title": entry.get("title", "").strip(),
+        "link": entry.get("link", ""),
+        "summary": clean_summary[:200] + "..." if len(clean_summary) > 200 else clean_summary,
+        "published": pub_time_str,
+        "published_ts": pub_ts
+    }
+
 
 class NewsCrawler:
     
@@ -50,53 +106,51 @@ class NewsCrawler:
 
             result = []
             for entry in feed.entries[:limit]:
-                # 處理時間格式
-                pub_time_str = ""
-                pub_ts = 0
-                if hasattr(entry, 'published_parsed') and entry.published_parsed:
-                    # feedparser exposes published_parsed as a UTC time tuple.
-                    # timegm keeps the epoch stable regardless of the host timezone.
-                    pub_ts = calendar.timegm(entry.published_parsed)
-                    pub_time_str = datetime.fromtimestamp(pub_ts, timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M 台北')
-                
-                # 簡單清理 summary (移除 HTML 標籤)
-                raw_summary = entry.get('summary', '')
-                clean_summary = BeautifulSoup(raw_summary, "html.parser").get_text(separator=' ', strip=True) if raw_summary else ""
-                
-                result.append({
-                    "source": ((str(entry.get("source", {}).get("title", "")) + "（Google 新聞彙整）")
-                               if source_key == "google_tw" and entry.get("source", {}).get("title")
-                               else source_info["name"]),
-                    "emoji": source_info["emoji"],
-                    "title": entry.get("title", "").strip(),
-                    "link": entry.get("link", ""),
-                    "summary": clean_summary[:200] + "..." if len(clean_summary) > 200 else clean_summary,
-                    "published": pub_time_str,
-                    "published_ts": pub_ts
-                })
+                # A malformed later entry in a shared feed must not discard
+                # valid articles already parsed for shorter requests.
+                try:
+                    result.append(_article(entry, source_key, source_info))
+                except Exception:
+                    continue
             return result
         except Exception as e:
             print(f"Error fetching RSS {source_key}: {e}")
             return []
 
     @staticmethod
-    def fetch_all(sources: list = None, limit_per_source: int = 5) -> list:
-        all_news = []
-        target_sources = sources if sources else list(RSS_SOURCES.keys())
-        
-        # Include a working aggregate feed even when legacy UI selects old feeds.
-        target_sources = list(dict.fromkeys([*target_sources, "google_tw"]))
-        futures = [NEWS_EXECUTOR.submit(NewsCrawler.fetch_rss, key, limit_per_source, 4)
-                   for key in target_sources if key in RSS_SOURCES]
-        done, pending = wait(futures, timeout=12)
-        for future in done:
+    def fetch_feeds(sources, limit, *, deadline, timeout=4):
+        """Collect independent rows by source, keeping partial results on timeout."""
+        # Known sources and a fixed upstream timeout bound the shared registry.
+        # Custom slices (including negative limits) keep the original fetch semantics.
+        share = 0 < limit <= _SHARED_RSS_LIMIT and timeout == 4
+        futures = {
+            key: (_submit_feed(key, timeout) if share else
+                  NEWS_EXECUTOR.submit(NewsCrawler.fetch_rss, key, limit, timeout))
+            for key in sources if key in RSS_SOURCES
+        }
+        wait(futures.values(), timeout=deadline)
+        feeds = {}
+        for key, future in futures.items():
+            feeds[key] = []
+            if not future.done():
+                if not share:
+                    future.cancel()
+                continue
             try:
-                all_news.extend(future.result())
+                rows = future.result()
+                feeds[key] = [dict(row) for row in (rows[:limit] if share else rows)]
             except Exception:
-                pass
-        for future in pending:
-            future.cancel()
-                
+                # One unavailable feed must not discard the other sources.
+                continue
+        return feeds
+
+    @staticmethod
+    def fetch_all(sources: list = None, limit_per_source: int = 5) -> list:
+        # Include a working aggregate feed even when legacy UI selects old feeds.
+        target_sources = dict.fromkeys([*(sources or RSS_SOURCES), "google_tw"])
+        feeds = NewsCrawler.fetch_feeds(target_sources, limit_per_source, deadline=12)
+        all_news = [item for rows in feeds.values() for item in rows]
+
         # 依時間排序 (最新的在前面)
         all_news.sort(key=lambda x: x.get('published_ts', 0), reverse=True)
         now_ts = datetime.now(timezone.utc).timestamp()

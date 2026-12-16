@@ -2,14 +2,8 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const html = fs.readFileSync('static/index.html', 'utf8');
-const workspace = fs.readFileSync('static/workspace.js', 'utf8');
+const {html, js, scripts, slice} = require('./site_assets.cjs');
 const css = fs.readFileSync('static/workspace.css', 'utf8');
-const slice = (start, end) => {
-  const a = html.indexOf(start), b = html.indexOf(end, a + start.length);
-  assert.ok(a >= 0 && b > a, `missing production seam: ${start}`);
-  return html.slice(a, b);
-};
 class Element {
   constructor(id = '') {
     this.id = id; this.value = ''; this.checked = false; this.disabled = false;
@@ -28,6 +22,7 @@ class Element {
   get textContent() {return this._text + this.children.map(child => child.textContent).join('');}
   set innerHTML(value) {
     this._html = String(value); this._text = ''; this.children = [];
+    this.retryGraphs = [...this._html.matchAll(/<button\b[^>]*data-retry-graph[^>]*>/g)].map(() => new Element());
     this.sections = [...this._html.matchAll(/data-snapshot-section="([^"]+)"/g)].map(match => {
       const node = new Element(); node.dataset.snapshotSection = match[1]; return node;
     });
@@ -58,7 +53,11 @@ class Element {
   focus() {this.owner.activeElement = this;}
   getClientRects() {return this.hidden ? [] : [{}];}
   querySelector(selector) {return this.child || (this.child = new Element(selector));}
-  querySelectorAll(selector) {return selector === '[data-screener-ticker]' ? this.stockLinks || [] : [];}
+  contains(node) {return this.children.includes(node) || (this.retryGraphs || []).includes(node);}
+  querySelectorAll(selector) {
+    if (selector === '[data-retry-graph]') return this.retryGraphs || [];
+    return selector === '[data-screener-ticker]' ? this.stockLinks || [] : [];
+  }
 }
 const routes = ['war', 'stress', 'tech', 'kline', 'backtest', 'news', 'sentiment', 'insights', 'screener', 'volume-settings'];
 function harness() {
@@ -107,20 +106,13 @@ function harness() {
     }
   };
   vm.createContext(ctx);
-  vm.runInContext(workspace
-    + slice('const pageTitles = {', '// ============================\n// MOBILE SIDEBAR')
-    + slice('async function loadVolumeSettings()', '// ============================\n// POSITIONS')
+  vm.runInContext(scripts.get('workspace.js')
+    + slice('const pageTitles = {', '// MOBILE SIDEBAR')
     + slice('async function logout()', 'function updateAuthUI()')
-    + slice('let portfolioLoadVersion = 0;', 'async function syncPositions()')
-    + slice('function hasStressQuote(', '// ============================\n// TECH ANALYSIS')
-    + slice('function escapeRoutingText(', 'function renderTechTable(')
-    + slice('function renderTechTable(', 'function sortTechTable(')
-    + slice('function renderStockListHTML(', 'function insightNumber(')
-    + slice('function safeNewsUrl(', 'async function fetchMarketInsights(')
-    + slice('function insightNumber(', 'function safeNewsUrl(')
-    + slice('function snapshotMeta(', 'function homeIndicatorHtml(')
-    + slice('function setKlineDays(', '// ============================\n// NEWS ANALYSIS')
-    + slice('async function fetchFundamentalsAndChips(', '// ============================\n// MODALS'), ctx);
+    + slice('async function loadVolumeSettings()', 'async function syncPositions()')
+    + scripts.get('analysis.js') + scripts.get('charts.js') + scripts.get('backtest.js')
+    + scripts.get('screener.js') + scripts.get('insights.js') + scripts.get('fundamentals.js'), ctx);
+  ctx.fetchMarketInsights = () => calls.push({market: true});
   document.getElementById('page-war').classList.add('active');
   ctx.resetBacktestCosts(); document.getElementById('backtest-days').value = '365';
   document.getElementById('sub-indicator-select').value = 'volume';
@@ -279,14 +271,14 @@ async function checkStressPortfolio() {
   assert.match(html, /class="app active"/); assert.match(html, /id="page-war"[^>]*class="page active"|class="page active"[^>]*id="page-war"/);
   assert.equal((html.match(/class="nav-section"/g) || []).length, 4);
   for (const route of routes) assert.match(html, new RegExp(`data-page="${route}"`));
-  assert.ok(html.indexOf('src="/static/workspace.js"') < html.indexOf('const pageTitles ='));
-  assert.match(html, /typeof initWorkspace === 'function'/);
+  assert.ok(js.indexOf('function initWorkspace(') < js.indexOf('const pageTitles ='));
+  assert.match(js, /typeof initWorkspace === 'function'/);
   assert.match(html, /全市場技術分析/); assert.match(html, /全市場新聞/);
   for (const days of [30, 90, 180, 365]) assert.match(html, new RegExp(`data-days="${days}"`));
   for (const indicator of ['volume', 'macd', 'kd', 'rsi']) assert.match(html, new RegExp(`value="${indicator}"`));
   for (const id of ['stress-result', 'btn-stress', 'btn-news', 'btn-sentiment', 'btn-screener', 'auth-modal', 'stress-history-modal', 'chat-panel']) assert.ok(html.includes(`id="${id}"`), id);
   assert.match(css, /\.table-scroll\{[^}]*overflow(?:-x)?:\s*auto/); assert.match(css, /@media[^\n]*768/); assert.match(css, /prefers-reduced-motion/);
-  assert.match(html, /'1': 'war'.*'9': 'screener'/); assert.match(html, /e.key === '\/'/);
+  assert.match(js, /'1': 'war'.*'9': 'screener'/); assert.match(js, /e.key === '\/'/);
   const clearChatButton = html.match(/<button\b[^>]*onclick="clearChat\(\)"[^>]*>([\s\S]*?)<\/button>/);
   assert.ok(clearChatButton, 'original clear-chat action retained');
   assert.ok(clearChatButton[1].replace(/<[^>]*>/g, '').trim(), 'clear-chat action must have a visible label');
@@ -330,6 +322,77 @@ async function checkStressPortfolio() {
     rapid.timers.find(timer => timer.delay === 100).fn(); await flush();
     assert.equal(rapid.calls.length, 0, 'changed epoch cancels deferred action even after selecting the original ticker again');
   }
+
+  const queuedChart = harness();
+  queuedChart.ctx.openWorkspaceKline('2330.TW');
+  queuedChart.ctx.switchWorkspaceTool('backtest');
+  queuedChart.timers.find(timer => timer.delay === 100).fn();
+  assert.equal(queuedChart.calls.length, 0, 'leaving the chart cancels queued requests');
+
+  const lazy = harness(), downloads = [], library = lazy.ctx.echarts;
+  delete lazy.ctx.echarts;
+  lazy.ctx.clearTimeout = () => {};
+  lazy.document.head = {appendChild(script) {
+    assert.match(script.src, /echarts/);
+    script.remove = () => {};
+    downloads.push(script);
+  }};
+  lazy.ctx.setWorkspaceTicker('2330.TW');
+  lazy.ctx.switchWorkspaceTool('kline');
+  assert.equal(downloads.length, 0);
+  lazy.ctx.response = endpoint => endpoint.startsWith('/kline/') ? candles('2330.TW') : {status: 'error'};
+  const failed = lazy.ctx.fetchKline();
+  await flush();
+  assert.ok(lazy.calls.some(call => call.endpoint === '/analyze'));
+  downloads[0].onerror();
+  await failed;
+  assert.match(lazy.el('kline-chart-title').textContent, /元件暫缺/);
+  const attempts = [lazy.ctx.fetchKline(), lazy.ctx.fetchKline()];
+  await flush();
+  assert.equal(downloads.length, 2, 'one failed download and one shared retry');
+  lazy.ctx.switchWorkspaceTool('backtest');
+  lazy.ctx.echarts = library;
+  downloads[1].onload();
+  await Promise.all(attempts);
+  assert.equal(lazy.charts.length, 0, 'ignore stale script completion');
+  lazy.ctx.switchWorkspaceTool('kline');
+  await lazy.ctx.fetchKline();
+  assert.equal(lazy.charts.length, 1);
+
+  // Leaving during chart download preserves a usable retry on the current results.
+  const graph = harness(), graphLibrary = graph.ctx.echarts;
+  delete graph.ctx.echarts;
+  graph.ctx.clearTimeout = () => {};
+  const pendingScripts = [];
+  graph.document.head = {appendChild(script) {script.remove = () => {}; pendingScripts.push(script);}};
+  graph.ctx.switchWorkspaceTool('screener');
+  const screen = ticker => ({status: 'success', data: [{target: {ticker}, supply_chain: {}}]});
+  graph.ctx.response = () => screen('2330.TW');
+  const waiting = graph.ctx.runScreener();
+  await flush();
+  assert.equal(pendingScripts.length, 1);
+  graph.ctx.switchWorkspaceTool('backtest');
+  graph.ctx.switchWorkspaceTool('screener');
+  graph.ctx.echarts = graphLibrary;
+  pendingScripts[0].onload();
+  await waiting;
+  assert.equal(graph.charts.length, 0, 'obsolete draw skipped even after returning');
+  const resultBox = graph.el('screener-result');
+  const retry = resultBox.querySelectorAll('[data-retry-graph]')[0];
+  assert.match(resultBox.innerHTML, /重新載入關聯圖/);
+  retry.listeners.click();
+  await flush();
+  assert.equal(graph.charts.length, 1);
+  assert.match(graph.charts[0].options[0].series[0].data[0].name, /^2330\.TW/);
+  assert.equal(graph.calls.length, 1, 'retry reuses results without another POST');
+  assert.equal(graph.calls[0].method, 'POST');
+  graph.ctx.response = () => screen('6488.TWO');
+  await graph.ctx.runScreener();
+  retry.listeners.click();
+  await flush();
+  assert.equal(graph.charts.length, 2, 'a detached retry cannot redraw older results');
+  assert.match(graph.charts[1].options[0].series[0].data[0].name, /^6488\.TWO/);
+  assert.equal(graph.calls.length, 2);
 
   const h = harness(), {ctx, el, run, calls} = h;
   // About isolation, focus, and drafts retained without GSAP or an API request.
@@ -444,5 +507,5 @@ async function checkStressPortfolio() {
   n.document.modal = {querySelectorAll: () => [first, last], contains: node => [first, last].includes(node)};
   let prevented = 0; n.document.activeElement = last; n.emit({key: 'Tab', preventDefault: () => prevented++}); assert.equal(n.document.activeElement, first);
   n.emit({key: 'Tab', shiftKey: true, preventDefault: () => prevented++}); assert.equal(n.document.activeElement, last); assert.equal(prevented, 2);
-  console.log('Integrated UI offline checks passed: routes/About/focus, tools and chart races, portfolio coverage/valuation/history, notification drafts/recovery/account isolation.');
+  console.log('Integrated UI AC01-12 offline checks passed: routes/About/focus, shared ticker/manual tools, snapshot/charts/analysis/chips/backtest races, saved portfolio coverage/valuation/history, notification drafts/recovery/account isolation.');
 })().catch(error => {console.error(error); process.exitCode = 1;});

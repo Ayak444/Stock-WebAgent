@@ -64,20 +64,27 @@ class DashboardReliabilityTests(unittest.TestCase):
         companies = [{'公司代號': str(10000 + i), '公司簡稱': f'company{i}'} for i in range(2100)]
         now = time.time()
         news = [{'title': f'10000 update {i}', 'published_ts': now - i} for i in range(100)]
-        with patch('market_insights.re.compile', wraps=re.compile) as compile_pattern:
+        import market_insights
+        with patch('market_insights.re.compile', wraps=re.compile) as compile_pattern, \
+             patch('market_insights._news_code_mention', wraps=market_insights._news_code_mention) as mention:
             result = rank_trending_stocks(news, companies, now_ts=now)
         self.assertEqual(result[0]['ticker'], '10000')
         self.assertEqual(result[0]['mention_count'], 100)
-        self.assertLessEqual(compile_pattern.call_count, len(companies))
+        self.assertEqual(result, rank_trending_stocks(news, companies[:1], now_ts=now))
+        self.assertEqual(compile_pattern.call_count, 1)
+        self.assertEqual(mention.call_count, len(news))
 
     def test_slow_feed_does_not_discard_healthy_feed(self):
         good, slow = Future(), Future()
         good.set_result([{'title': 'current', 'published_ts': time.time() - 10}])
         service = MarketInsightsService()
-        with patch('market_insights.RSS_SOURCES', {'good': {'name': 'good'}, 'slow': {'name': 'slow'}}), \
-             patch('market_insights.NEWS_EXECUTOR.submit', side_effect=[good, slow]), \
-             patch('market_insights.wait'):
+        sources = {'good': {'name': 'good'}, 'slow': {'name': 'slow'}}
+        with patch('market_insights.RSS_SOURCES', sources), patch('news_crawler.RSS_SOURCES', sources), \
+             patch('news_crawler.NEWS_EXECUTOR.submit', side_effect=[good, slow]), \
+             patch('news_crawler.wait'):
             result = service._recent_news()
+        self.assertFalse(slow.cancelled())
+        slow.set_result([])
         self.assertEqual(len(result['items']), 1)
         self.assertEqual(result['unavailable_sources'], ['slow'])
 

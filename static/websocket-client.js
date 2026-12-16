@@ -221,7 +221,7 @@ class StockWebSocketClient {
     }
 }
 
-// ===== 使用示例 =====
+// ===== Single page connection =====
 let wsClient = null;
 
 async function initializeWebSocket() {
@@ -291,9 +291,6 @@ function addNewsItem(news) {
     // 添加新聞到面板
     console.log('添加新聞:', news);
 }
-
-// 在 DOM 加載完成時初始化
-document.addEventListener('DOMContentLoaded', initializeWebSocket);
 
 // 在頁面卸載時斷開連接
 window.addEventListener('beforeunload', () => {

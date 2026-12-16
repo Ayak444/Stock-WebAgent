@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
 import requests
 
-from news_crawler import NewsCrawler, RSS_SOURCES, NEWS_EXECUTOR
+from news_crawler import NewsCrawler, RSS_SOURCES
 
 
 TDCC_DISTRIBUTION_URL = "https://openapi.tdcc.com.tw/v1/opendata/1-5"
@@ -370,10 +370,11 @@ def rank_trending_stocks(
         code = str(row.get("公司代號", "")).strip()
         name = str(row.get("公司簡稱", "")).strip()
         if re.fullmatch(r"\d{4,6}", code) and len(name) >= 2:
-            # Official profiles exceed re's small global cache. Compile once per
-            # profile rather than recompiling every ticker for every article.
-            profiles.append((code, name, re.compile(rf"(?<!\d){re.escape(code)}(?!\d)")))
+            profiles.append((code, name))
 
+    # Most articles mention only a few issuers. Compile boundary checks on
+    # first use and reuse those patterns only within this ranking pass.
+    code_patterns = {}
     stats: Dict[str, Dict[str, Any]] = {}
     for article in recent_unique_news(news_items, now_ts):
         title = str(article.get("title", "")).strip()
@@ -382,8 +383,12 @@ def rank_trending_stocks(
         if not text.strip():
             continue
         mentioned = []
-        for code, name, code_pattern in profiles:
-            code_match = _news_code_mention(text, code_pattern)
+        for code, name in profiles:
+            code_match = False
+            if code in text:
+                if code not in code_patterns:
+                    code_patterns[code] = re.compile(rf"(?<!\d){re.escape(code)}(?!\d)")
+                code_match = _news_code_mention(text, code_patterns[code])
             name_match = name not in AMBIGUOUS_STOCK_NAMES and name in text
             if name == "時報":
                 name_match = bool(NEWS_TIMES_COMPANY.search(text))
@@ -638,20 +643,9 @@ class MarketInsightsService:
             items = []
             successful_sources = []
             unavailable_sources = []
-            futures = {key: NEWS_EXECUTOR.submit(NewsCrawler.fetch_rss, key, 100, RSS_TIMEOUT_SECONDS)
-                       for key in RSS_SOURCES}
-            wait(futures.values(), timeout=RSS_TIMEOUT_SECONDS + 4)
-            fetched = {}
-            for key, future in futures.items():
-                if not future.done():
-                    future.cancel()
-                    future.add_done_callback(_consume_future_exception)
-                    fetched[key] = []
-                    continue
-                try:
-                    fetched[key] = future.result()
-                except Exception:
-                    fetched[key] = []
+            fetched = NewsCrawler.fetch_feeds(
+                RSS_SOURCES, 100, timeout=RSS_TIMEOUT_SECONDS, deadline=RSS_TIMEOUT_SECONDS + 4
+            )
             for key, source_info in RSS_SOURCES.items():
                 source_name = str(source_info.get("name", key))
                 rows = fetched.get(key, [])
@@ -666,7 +660,12 @@ class MarketInsightsService:
                 "successful_sources": successful_sources,
                 "unavailable_sources": unavailable_sources,
             }
-        return self._cached("recent_news", 10 * 60, load)
+        bundle = self._cached("recent_news", 10 * 60, load)
+        return {
+            "items": [dict(row) for row in bundle["items"]],
+            "successful_sources": list(bundle["successful_sources"]),
+            "unavailable_sources": list(bundle["unavailable_sources"]),
+        }
 
     def _all_companies(self) -> List[Dict[str, Any]]:
         listed = self._listed_companies()

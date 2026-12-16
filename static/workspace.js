@@ -2,7 +2,7 @@
 let workspaceTicker = '';
 let workspaceEpoch = 0;
 let workspaceView = 'overview';
-const workspaceRequests = {kline: 0, snapshot: 0, backtest: 0, valuation: 0, valuationcalc: 0};
+const workspaceRequests = {kline: 0, screener: 0, snapshot: 0, backtest: 0, valuation: 0, valuationcalc: 0};
 let notificationSaved = null;
 let notificationLoadVersion = 0;
 let notificationSaveVersion = 0;
@@ -68,10 +68,11 @@ function openWorkspaceKline(ticker) {
   navigateTo('kline');
   const selectedTicker = workspaceTicker;
   const selectedEpoch = workspaceEpoch;
+  const version = workspaceRequests.kline;
   // An explicit result click keeps its original chart/analysis action. A later
   // stock selection cancels this queued action rather than analyzing that stock.
   setTimeout(() => {
-    if (workspaceTicker === selectedTicker && workspaceEpoch === selectedEpoch) fetchKline();
+    if (workspaceTicker === selectedTicker && workspaceEpoch === selectedEpoch && version === workspaceRequests.kline) fetchKline();
   }, 100);
   return true;
 }
@@ -190,7 +191,25 @@ function applyNotificationCandidate() {
   document.getElementById('volume-draft-state').textContent = `${candidate} 已加入未儲存草稿。確認股票與 Discord 設定後，按儲存。`;
 }
 
+// Invalidate pending drawings even if the user leaves and immediately returns.
+function leaveChartPage(nextPage) {
+  if (nextPage !== 'kline') {
+    workspaceRequests.kline++;
+    const title = document.getElementById('kline-chart-title');
+    if (title.textContent.includes('載入中')) title.textContent = '請重新載入圖表';
+  }
+  if (nextPage !== 'screener') {
+    workspaceRequests.screener++;
+    const button = document.getElementById('btn-screener');
+    if (button.disabled) {
+      button.disabled = false;
+      document.getElementById('screener-result').replaceChildren();
+    }
+  }
+}
+
 function openAbout() {
+  leaveChartPage('about');
   const landing = document.getElementById('landing');
   const app = document.querySelector('.app');
   landing.hidden = false; landing.style.display = 'block'; landing.style.removeProperty('opacity'); landing.style.removeProperty('transform');

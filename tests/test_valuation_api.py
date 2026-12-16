@@ -1,19 +1,13 @@
 """Execute the production valuation model and endpoints without importing main."""
-import ast
-import asyncio
 import copy
 import unittest
-import warnings
-from pathlib import Path
-from types import SimpleNamespace
-from uuid import UUID, uuid4
+from unittest.mock import patch
+from uuid import UUID
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
 
-from valuation_service import calculate_valuation
+import valuation_api
 
 
 def api_snapshot():
@@ -29,29 +23,15 @@ def api_snapshot():
             }}
 
 
-def load_api(snapshot):
-    tree = ast.parse(Path("main.py").read_text(encoding="utf-8"))
-    names = {"ValuationAssumptionsRequest", "get_valuation", "post_valuation_assumptions"}
-    nodes = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef)) and node.name in names]
-    if len(nodes) != 3:
-        raise AssertionError("Production valuation model/endpoints missing")
-    for node in nodes:
-        node.decorator_list = []
-    namespace = {"__name__": __name__, "BaseModel": BaseModel, "asyncio": asyncio,
-                 "JSONResponse": JSONResponse, "HTTPException": HTTPException, "uuid4": uuid4,
-                 "valuation_service": SimpleNamespace(snapshot=snapshot),
-                 "calculate_valuation": calculate_valuation}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), "main.py", "exec"), namespace)
-    app = FastAPI()
-    app.add_api_route("/api/valuation/{ticker}", namespace["get_valuation"], methods=["GET"])
-    app.add_api_route("/api/valuation/{ticker}/assumptions", namespace["post_valuation_assumptions"], methods=["POST"])
-    return TestClient(app)
-
-
 class ValuationApiTests(unittest.TestCase):
     def setUp(self):
         self.payload = api_snapshot()
-        self.client = load_api(lambda _ticker: copy.deepcopy(self.payload))
+        self.snapshot = self.enterContext(patch.object(
+            valuation_api.valuation_service, "snapshot", side_effect=lambda _ticker: copy.deepcopy(self.payload)
+        ))
+        app = FastAPI()
+        app.include_router(valuation_api.router)
+        self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
     def test_get_preserves_source_dates_and_gives_unique_request_ids(self):
@@ -85,8 +65,8 @@ class ValuationApiTests(unittest.TestCase):
     def test_invalid_ticker_errors_are_400_get_and_422_post(self):
         def invalid(_ticker):
             raise ValueError("有效台股代號 required")
-        client = load_api(invalid)
-        self.addCleanup(client.close)
+        self.snapshot.side_effect = invalid
+        client = self.client
         self.assertEqual(client.get("/api/valuation/bad").status_code, 400)
         self.assertEqual(client.post("/api/valuation/bad/assumptions", json={}).status_code, 422)
 

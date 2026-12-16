@@ -1,17 +1,9 @@
 // Execute the actual homepage helpers using a fake DOM; no network or credentials.
-const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const html = fs.readFileSync('static/index.html', 'utf8');
-for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) new vm.Script(script[1]);
-const slice = (start, end) => {
-  assert.ok(html.includes(start) && html.includes(end), 'source seams must exist');
-  return html.slice(html.indexOf(start), html.indexOf(end, html.indexOf(start)));
-};
+const {scripts, slice} = require('./site_assets.cjs');
 const source = slice('let homeOverviewLoading', 'function calendarReadableSourceUrl(')
-  + slice('function escapeRoutingText(', 'function renderTechTable(')
-  + slice('function safeNewsUrl(', 'async function fetchMarketInsights(')
-  + slice('function homeIndicatorHtml(', 'async function fetchFundamentalsAndChips(');
+  + scripts.get('analysis.js') + scripts.get('insights.js');
 const decode = text => text.replace(/&(amp|lt|gt|quot|#39);/g, (_, key) => ({amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'"})[key]);
 class Element {
   constructor(tag) {this.tag = tag; this.children = []; this.style = {}; this.dataset = {}; this.disabled = false; this.listeners = {}; this.markup = ''; this.text = '';}
@@ -129,9 +121,21 @@ const count = (text, pattern) => (text.match(pattern) || []).length;
 
   // Initial load invokes news/overview independently and leaves AI manual.
   const initCalls = [];
-  const initial = {setInterval: () => {}};
-  ['fetchMarketCalendar', 'fetchHomeOverview', 'fetchHomeNews', 'fetchStockNames', 'checkHealth', 'updateAuthUI', 'restoreAuth', 'initLanding', 'fetchRankings', 'fetchMarketStatus', 'updateClock', 'fetchWarData'].forEach(name => {initial[name] = () => initCalls.push(name);});
-  vm.createContext(initial); vm.runInContext(slice('function init() {', 'window.onload = init;'), initial); initial.init();
+  const initial = {setInterval() {}, document: {
+    addEventListener(event, fn, options) {
+      if (event === 'DOMContentLoaded') {
+        assert.equal(options.once, true);
+        assert.equal(initial.ready, undefined);
+        initial.ready = fn;
+      }
+    }
+  }};
+  ['initializeWebSocket', 'initWorkspace', 'fetchMarketCalendar', 'fetchHomeOverview', 'fetchHomeNews', 'fetchStockNames', 'checkHealth', 'updateAuthUI', 'restoreAuth', 'initLanding', 'fetchRankings', 'fetchMarketStatus', 'updateClock', 'fetchWarData'].forEach(name => {initial[name] = () => initCalls.push(name);});
+  vm.createContext(initial); vm.runInContext(scripts.get('app.js'), initial);
+  assert.equal(initCalls.length, 0);
+  initial.initLanding = () => {};
+  initial.ready();
+  for (const name of ['initializeWebSocket', 'initWorkspace']) assert.equal(initCalls.filter(n => n === name).length, 1);
   assert.equal(initCalls.filter(name => name === 'fetchHomeOverview').length, 1);
   assert.equal(initCalls.filter(name => name === 'fetchHomeNews').length, 1);
   assert.ok(!initCalls.includes('fetchWarData'));

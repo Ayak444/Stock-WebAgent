@@ -1,15 +1,15 @@
-const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/strict");
-const html=fs.readFileSync("static/index.html","utf8");
-const start=html.indexOf("let sentimentRequestVersion =");
-const end=html.indexOf("// SCREENER",start);
-assert.ok(start>0&&end>start);
+const vm=require("node:vm"),assert=require("node:assert/strict");
+const {scripts} = require('./site_assets.cjs');
+const news = scripts.get('news.js');
+const start = news.indexOf('let sentimentRequestVersion =');
+assert.ok(start >= 0);
 function harness(){
  const nodes=new Map(),calls=[];
  const node=id=>{if(!nodes.has(id))nodes.set(id,{innerText:"",innerHTML:"",style:{},disabled:false});return nodes.get(id);};
  const ctx={document:{getElementById:node},URL,console,
   escapeRoutingText:value=>String(value).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),
   apiCall:async()=>{calls.push(1);return ctx.response();}};
- vm.createContext(ctx);vm.runInContext(html.slice(start,end),ctx);
+ vm.createContext(ctx);vm.runInContext(news.slice(start),ctx);
  return {ctx,node,calls};
 }
 const fixture=()=>({score:56,label:"neutral",reasoning:"formula",methodology:{description:"project mapping"},

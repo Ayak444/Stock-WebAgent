@@ -752,7 +752,8 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("completed_no_signal|completed_delivered|market_closed)", script)
         self.assertIn("exit 1", script)
         if shutil.which("bash"):
-            subprocess.run(["bash", "-n"], input=script, text=True, check=True, timeout=5)
+            # Preserve LF on Windows when sending the workflow to Bash.
+            subprocess.run(["bash", "-n"], input=script.encode("utf-8"), check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq required for workflow shell replay")
     async def test_workflow_replays_skip_success_unconfirmed_and_midnight(self):

@@ -3,14 +3,34 @@ import asyncio
 import time
 import re
 from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import dataclass
+from threading import Lock
 from urllib.parse import quote
 import numpy as np
 import pandas as pd
 from route_gateway import audit
 
+
+@dataclass
+class _HistoryFlight:
+    task: asyncio.Task
+    waiters: int = 0
+
+
+def _copy_history(frame, *, from_cache=False):
+    result = frame.copy(deep=True)
+    # Some pandas versions share nested attrs even with deep=True.
+    result.attrs['route'] = deepcopy(frame.attrs['route'])
+    result.attrs['route']['from_cache'] = from_cache
+    return result
+
+
 class MarketRouter:
     def __init__(self):
         self.cache = OrderedDict()
+        self._cache_lock = Lock()
+        self._flights = {}
 
     @staticmethod
     def validate(frame, days):
@@ -52,34 +72,68 @@ class MarketRouter:
         # Bound official fallback to one year to avoid large request bursts.
         if len(months) > 13:
             raise ValueError('official range limit')
-        rows = []
         semaphore = asyncio.Semaphore(3)
+
         async def fetch_month(month):
             async with semaphore:
-                return await fetch('https://www.twse.com.tw/exchangeReport/STOCK_DAY'
+                data = await fetch('https://www.twse.com.tw/exchangeReport/STOCK_DAY'
                                    f'?response=json&date={month.strftime("%Y%m")}01&stockNo={ticker[:-3]}')
-        for data in await asyncio.gather(*(fetch_month(month) for month in months)):
+            rows = []
             if not data or data.get('stat') != 'OK':
                 raise ValueError('official unavailable')
             for row in data.get('data', []):
                 year, month_num, day = map(int, row[0].split('/'))
                 rows.append([pd.Timestamp(year+1911, month_num, day),
                              *[float(str(row[i]).replace(',', '')) for i in (3,4,5,6,1)]])
+            return rows
+
+        tasks = [asyncio.create_task(fetch_month(month)) for month in months]
+        try:
+            batches = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        rows = [row for batch in batches for row in batch]
         return pd.DataFrame(rows, columns=['Date','Open','High','Low','Close','Volume']).set_index('Date').tz_localize('Asia/Taipei')
 
     async def history(self, fetch, ticker, days):
         if not isinstance(days, int) or not 1 <= days <= 3650 or not re.fullmatch(r'[A-Za-z0-9.^=\-]{1,24}', ticker):
             raise ValueError('invalid ticker/range')
         key = (ticker, days)
-        if key in self.cache:
-            expiry, frame = self.cache[key]
-            if time.monotonic() < expiry:
-                self.cache.move_to_end(key)
-                result = frame.copy(deep=True)
-                result.attrs['route'] = {**frame.attrs['route'], 'from_cache': True}
-                audit('history', 'cache', 'success')
-                return result
-            del self.cache[key]
+        with self._cache_lock:
+            cached = self.cache.get(key)
+            if cached is not None:
+                if time.monotonic() < cached[0]:
+                    self.cache.move_to_end(key)
+                else:
+                    del self.cache[key]
+                    cached = None
+        if cached is not None:
+            audit('history', 'cache', 'success')
+            return _copy_history(cached[1], from_cache=True)
+
+        # Each loop exclusively owns its flights. No await during join/release.
+        flight_key = (asyncio.get_running_loop(), key)
+        flight = self._flights.get(flight_key)
+        if flight is None or flight.task.done():
+            flight = _HistoryFlight(asyncio.create_task(self._load_history(fetch, ticker, days)))
+            self._flights[flight_key] = flight
+        flight.waiters += 1
+        try:
+            frame = await asyncio.shield(flight.task)
+            return _copy_history(frame)
+        finally:
+            flight.waiters -= 1
+            if not flight.waiters:
+                if self._flights.get(flight_key) is flight:
+                    del self._flights[flight_key]
+                if not flight.task.done():
+                    flight.task.cancel()
+                await asyncio.gather(flight.task, return_exceptions=True)
+
+    async def _load_history(self, fetch, ticker, days):
         sources = [('yahoo', self.yahoo)]
         if re.fullmatch(r'\d{4,6}\.TW', ticker):
             sources.append(('twse', self.twse))
@@ -91,9 +145,12 @@ class MarketRouter:
                 frame.attrs['route'] = {'source': source, 'asof': frame.index[-1].date().isoformat(),
                     'degraded': bool(failures), 'from_cache': False, 'failed_sources': list(failures),
                     'price_basis': 'unadjusted_daily'}
-                self.cache[key] = (time.monotonic()+300, frame.copy(deep=True))
-                while len(self.cache) > 128:
-                    self.cache.popitem(last=False)
+                with self._cache_lock:
+                    key = (ticker, days)
+                    self.cache[key] = (time.monotonic() + 300, frame)
+                    self.cache.move_to_end(key)
+                    while len(self.cache) > 128:
+                        self.cache.popitem(last=False)
                 audit('history', source, 'success')
                 return frame
             except (ValueError, TypeError, KeyError, IndexError, asyncio.TimeoutError):

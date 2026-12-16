@@ -164,7 +164,7 @@ class PrivateEndpointTests(unittest.TestCase):
         self.assertNotEqual(self.store.save_account_volume_settings.call_args.args[1]['webhook_ciphertext'], webhook)
 
     def test_notification_recovery_ui_keeps_form_available_and_refreshes_after_save(self):
-        html = Path('static/index.html').read_text(encoding='utf-8')
+        html = Path('static/account.js').read_text(encoding='utf-8')
         load = html.split('async function loadVolumeSettings()', 1)[1].split('\nasync function ', 1)[0]
         save = html.split('async function saveVolumeSettings()', 1)[1].split('\nasync function ', 1)[0]
         self.assertIn('result.webhook_readable === false', load)

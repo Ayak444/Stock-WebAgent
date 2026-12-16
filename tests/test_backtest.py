@@ -452,6 +452,8 @@ class CashBacktestTests(TestCase):
 
     def test_ui_copy_units_and_escaping(self):
         html = Path("static/index.html").read_text(encoding="utf-8")
+        self.assertIn("/static/backtest.js", html)
+        html += Path("static/backtest.js").read_text(encoding="utf-8")
         self.assertIn("backtest-commission", html)
         self.assertIn("backtest-min-commission", html)
         self.assertIn("backtest-sell-tax", html)

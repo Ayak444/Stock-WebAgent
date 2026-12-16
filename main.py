@@ -10,7 +10,7 @@ import logging
 import pandas as pd
 import requests as http_requests
 from datetime import datetime, timezone, timedelta
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from ipaddress import ip_address
 from uuid import uuid4
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query, Request, Response, Depends
@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from urllib.parse import urlsplit
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from static_assets import StaticAssets
 
 # 新的核心模塊
 from cache_layer import cache_manager
@@ -27,7 +27,8 @@ from async_data_provider import get_async_provider, close_async_provider
 from task_queue import job_runner
 from websocket_system import ws_manager, msg_handler, initialize_websocket_system, shutdown_websocket_system
 # 原有模塊
-from routing_policy import get_sentiment_analysis
+import routing_policy
+from target_analysis import analyze_targets, analyze_targets_async
 from sentiment_service import sentiment_service
 from models import (
     TargetItem, AnalyzeRequest, ChatRequest, NewsRequest,
@@ -43,7 +44,9 @@ from database import Database, DuplicateEmailError, RegistrationStoreError, Acco
 from backtest import Backtester, SUPPORTED_BACKTEST_DAYS
 from screener_engine import analyze_related_stocks
 from market_insights import market_insights, recent_unique_news
-from valuation_service import valuation_service, calculate_valuation
+import insights_api
+import market_api
+import valuation_api
 from notifier import DiscordNotifier
 from volume_alerts import AccountVolumeAlertConfig, AccountVolumeAlertMonitor, should_startup_catchup
 from etf_golden_cross_alerts import ETFAlertConfig, ETFGoldenCrossMonitor, SCAN_TIMES, is_etf_alert_time
@@ -201,7 +204,7 @@ async def daily_analysis_task_async():
     results, _ = await _analyze_targets_async(_daily_market_targets())
     await asyncio.to_thread(db.save_market_analysis, results)
     desc = notifier.format_analysis(results)
-    notifier.send(f"📊 每日台股分析 {datetime.now().strftime('%Y-%m-%d')}", desc)
+    await asyncio.to_thread(notifier.send, f"📊 每日台股分析 {datetime.now().strftime('%Y-%m-%d')}", desc)
 
 
 async def _load_holder_alert_market(ticker: str):
@@ -224,16 +227,24 @@ async def run_volume_alert_startup_catchup():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 初始化資料庫連線與 WebSocket 系統 (需在任務隊列前完成)
-    async_provider = await get_async_provider()
-    await initialize_websocket_system(async_provider)
-    logger.info("✓ WebSocket 實時推送已啟動")
+    # Release in reverse order, even on partial startup or a failed shutdown.
+    async with AsyncExitStack() as cleanup:
+        async_provider = await get_async_provider()
+        cleanup.push_async_callback(close_async_provider)
+        cleanup.push_async_callback(shutdown_websocket_system)
+        await initialize_websocket_system(async_provider)
+        logger.info("✓ WebSocket 實時推送已啟動")
 
-    # 啟動異步任務隊列
-    await job_runner.start()
-    logger.info("✓ 異步任務隊列已啟動")
-    
-    # 啟動定時任務
+        cleanup.push_async_callback(job_runner.stop)
+        await job_runner.start()
+        logger.info("✓ 異步任務隊列已啟動")
+
+        await _schedule_jobs()
+        yield
+    logger.info("✓ 應用清理完成")
+
+
+async def _schedule_jobs():
     job_runner.schedule_daily(
         "daily_analysis",
         "每日股票與資產配置分析",
@@ -290,14 +301,7 @@ async def lifespan(app: FastAPI):
         logger.warning("etf_golden_cross configuration_invalid reasons=%s", etf_alert_config.errors)
 
     logger.info("✓ 定時任務已排程（每日 22:00；監控視設定啟用）")
-    
-    yield
-    
-    # 清理
-    await job_runner.stop()
-    await shutdown_websocket_system()
-    await close_async_provider()
-    logger.info("✓ 應用清理完成")
+
 
 app = FastAPI(title="台股智能分析 API", version="4.0（多代理升級版）", lifespan=lifespan)
 
@@ -325,171 +329,19 @@ etf_alert_config = ETFAlertConfig.from_env()
 etf_alert_monitor = ETFGoldenCrossMonitor(etf_alert_config, db)
 
 async def _analyze_targets_async(targets, mode="quick"):
-    """
-    異步目標分析 - 使用新的多代理系統
-    並行獲取數據、計算指標、執行 AI 分析
-    """
-    async_provider = await get_async_provider()
-    
-    # 並行獲取籌碼、匯率和所有股票的歷史數據
-    chip_task = asyncio.create_task(async_provider.get_chip_data())
-    fx_task = asyncio.create_task(async_provider.get_fx_status())
-    
-    # 為所有目標並行獲取歷史數據
-    history_tasks = {
-        t.id: asyncio.create_task(async_provider.get_stock_history(t.id, days=180))
-        for t in {t.id: t for t in targets}.values()
-    }
-
-    # 等待所有初始任務完成
-    chip = await chip_task
-    fx_val, fx_note = await fx_task
-    histories = dict(zip(history_tasks, await asyncio.gather(*history_tasks.values())))
-    news_text = ""
-    if mode == "deep" and mai_client.enabled:
-        try:
-            news_list = (await asyncio.to_thread(NewsCrawler.fetch_all, limit_per_source=3))[:5]
-            news_text = "\n".join(str(n.get("title", ""))[:500] for n in news_list)
-        except Exception:
-            news_text = "News unavailable"
-
-    results = []
-    consecutive_errors = 0
-
-    for index, t in enumerate(targets):
-        df = histories[t.id]
-        try:
-            if df.empty:
-                results.append({
-                    "name": t.name, "ticker": t.id, "price": 0,
-                    "score": 0, "advice": "資料讀取失敗", "pl": 0,
-                    "valuation": "無數據", "signals": ["無法取得歷史資料"],
-                    "exit": "-", "sl": 0, "route": df.attrs.get("route", {})
-                })
-                continue
-
-            # 計算技術指標
-            df_with_indicators = TechnicalAnalyzer.calculate_indicators(df)
-            last = df_with_indicators.iloc[-1]
-            price = float(last['Close'])
-            
-            # 組合技術指標數據
-            indicators = {
-                'MA5': float(last.get('MA5', price)),
-                'MA20': float(last.get('MA20', price)),
-                'MA60': float(last.get('MA60', price)),
-                'RSI': float(last.get('RSI', 50)),
-                'MACD': float(last.get('MACD', 0)),
-                'Signal': float(last.get('Signal', 0)),
-                'K': float(last.get('K', 50)),
-                'D': float(last.get('D', 50)),
-                'Volume': float(last.get('Volume', 0))
-            }
-
-            # 獲取實時價格
-            final_price = price  # Same dated daily bar as indicators.
-
-            # 傳統策略評估（快速通道）
-            eval_result = StrategyEngine.evaluate(
-                t.id, df_with_indicators, chip, fx_val, t.cost, t.shares
-            )
-
-            # 獲取新聞進行多代理分析
-            combined_advice, combined_score = eval_result['advice'], eval_result['score']
-            ai_route = {"requested": mode, "used": False, "reason": "quick"}
-            if mode == "deep":
-                ai_route["reason"] = "budget_limit" if index >= 5 else "unavailable"
-                if index < 5 and mai_client.enabled:
-                    try:
-                        from routing_policy import deep_analysis
-                        analysis = await asyncio.to_thread(deep_analysis, t.id, indicators, news_text)
-                        combined_advice, combined_score = analysis["advice"], analysis["score"]
-                        ai_route.update(used=True, reason="success")
-                    except AIUnavailable as exc:
-                        if exc.retry_after is None:
-                            ai_route["reason"] = "ai_failed_using_technical"
-                        else:
-                            ai_route.update(reason=exc.code, retry_after=exc.retry_after)
-                    except Exception:
-                        ai_route["reason"] = "ai_failed_using_technical"
-            audit("analysis", "ai" if ai_route["used"] else "technical", ai_route["reason"])
-
-            pl = round((final_price - t.cost) / t.cost * 100, 2) if t.cost > 0 else 0
-            results.append({
-                "name": t.name, "ticker": t.id,
-                "price": round(final_price, 2), "score": combined_score,
-                "advice": combined_advice, "pl": pl,
-                "valuation": eval_result['valuation'],
-                "signals": eval_result['signals'],
-                "exit": eval_result['exit_note'],
-                "sl": eval_result['stop_loss'],
-                "route": df.attrs.get("route", {}), "ai_route": ai_route,
-                "institutional": {"available": bool(chip.get(t.id)),
-                                  "used_in_score": bool(chip.get(t.id) and chip[t.id].get("as_of") == pd.Timestamp(df.index[-1]).date().isoformat()),
-                                  **(chip.get(t.id) or {"reason": "official_data_unavailable"})}
-            })
-            consecutive_errors = 0
-
-        except Exception as e:
-            consecutive_errors += 1
-            if consecutive_errors >= 3:
-                logger.error(f"全域例外熔斷：連續 {consecutive_errors} 次出現異常，中止分析。")
-                raise Exception(f"Circuit Breaker triggered: {e}")
-            logger.error(f"分析 {t.id} 出現異常: {e}")
-            traceback.print_exc()
-            results.append({
-                "name": t.name, "ticker": t.id, "price": 0,
-                "score": 0, "advice": "運算錯誤", "pl": 0,
-                "valuation": "無數據", "signals": [f"例外: {str(e)[:80]}"],
-                "exit": "-", "sl": 0
-            })
-    
-    return results, fx_note
+    return await analyze_targets_async(
+        targets, mode,
+        provider=await get_async_provider(),
+        evaluate=StrategyEngine.evaluate,
+        fetch_news=NewsCrawler.fetch_all,
+        deep_analysis=routing_policy.deep_analysis if mode == "deep" and mai_client.enabled else None,
+        audit=audit,
+    )
 
 
 def _analyze_targets(targets):
-    """
-    同步版本（保留以支持舊 API）
-    使用傳統的同步調用
-    """
-    chip = DataProvider.get_chip_data()
-    fx_val, fx_note = DataProvider.get_fx_status()
-    results = []
-    for t in targets:
-        try:
-            df = DataProvider.get_stock_history(t.id, days=180)
-            if df.empty:
-                results.append({
-                    "name": t.name, "ticker": t.id, "price": 0,
-                    "score": 0, "advice": "資料讀取失敗", "pl": 0,
-                    "valuation": "無數據", "signals": ["無法取得歷史資料"],
-                    "exit": "-", "sl": 0
-                })
-                continue
-            rt_price = DataProvider.get_realtime_price(t.id)
-            eval_result = StrategyEngine.evaluate(
-                t.id, df, chip, fx_val, t.cost, t.shares
-            )
-            price = rt_price or eval_result['price']
-            pl = round((price - t.cost) / t.cost * 100, 2) if t.cost > 0 else 0
-            results.append({
-                "name": t.name, "ticker": t.id,
-                "price": round(price, 2), "score": eval_result['score'],
-                "advice": eval_result['advice'], "pl": pl,
-                "valuation": eval_result['valuation'],
-                "signals": eval_result['signals'],
-                "exit": eval_result['exit_note'],
-                "sl": eval_result['stop_loss']
-            })
-        except Exception as e:
-            traceback.print_exc()
-            results.append({
-                "name": t.name, "ticker": t.id, "price": 0,
-                "score": 0, "advice": "運算錯誤", "pl": 0,
-                "valuation": "無數據", "signals": [f"例外: {str(e)[:80]}"],
-                "exit": "-", "sl": 0
-            })
-    return results, fx_note
+    return analyze_targets(targets, provider=DataProvider, evaluate=StrategyEngine.evaluate)
+
 
 def _extract_screener_prompt_payload(message: str):
     if not message:
@@ -932,7 +784,7 @@ async def analyze_news_batch(req: NewsSourceRequest):
             item['sentiment'] = '中立'
             item['impact'] = '低'
             item['ai_reason'] = ''
-        db.save_news_analysis({
+        await asyncio.to_thread(db.save_news_analysis, {
             "source": item['source'],
             "title": item['title'],
             "sentiment": item['sentiment'],
@@ -1344,117 +1196,10 @@ async def get_sentiment():
     except AIUnavailable as exc:
         return _ai_http_result(exc.response())
 
-@app.get("/market_status")
-def market_status():
-    is_open = DataProvider.is_market_open()
-    tw_tz = timezone(timedelta(hours=8))
-    return {"status": "success", "is_open": is_open, "time": datetime.now(tw_tz).isoformat()}
+app.include_router(market_api.router)
+app.include_router(insights_api.router)
+app.include_router(valuation_api.router)
 
-@app.get("/api/rankings")
-async def get_rankings():
-    data = await asyncio.to_thread(DataProvider.get_rankings)
-    return {"status": "success", "data": data}
-
-@app.get("/api/fundamentals/{ticker}")
-def get_fundamentals(ticker: str):
-    data = DataProvider.get_fundamentals(ticker)
-    return {"status": "success", "data": data}
-
-@app.get("/api/chips")
-def get_chips():
-    data = DataProvider.get_chip_data()
-    coverage = data.pop("_coverage", {})
-    return {"status": "success" if data else "unavailable", "data": data, "coverage": coverage,
-            "unit": "shares", "methodology": "官方單日外資與投信買賣超；不表示連續買超"}
-
-@app.get("/api/stock_names")
-def get_stock_names():
-    from screener_engine import OPENAPI_CACHE
-    return {"status": "success", "data": OPENAPI_CACHE.get("mapping", {})}
-
-
-@app.get("/api/market-insights")
-async def get_market_insights():
-    """Return industry leaders and the five most-mentioned recent stocks."""
-    return await asyncio.to_thread(market_insights.overview)
-
-
-class ValuationAssumptionsRequest(BaseModel):
-    current_pe: dict | None = None
-    scenarios: list[dict] | None = None
-
-
-@app.get("/api/valuation/{ticker}")
-async def get_valuation(ticker: str):
-    try:
-        result = await asyncio.to_thread(valuation_service.snapshot, ticker)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    result["request_id"] = str(uuid4())
-    return JSONResponse(status_code=503 if result["status"] == "unavailable" else 200, content=result)
-
-
-@app.post("/api/valuation/{ticker}/assumptions")
-async def post_valuation_assumptions(ticker: str, body: ValuationAssumptionsRequest):
-    try:
-        result = await asyncio.to_thread(valuation_service.snapshot, ticker)
-        computed = calculate_valuation(result, body.current_pe, body.scenarios)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    result["data"].update(computed)
-    result["request_id"] = str(uuid4())
-    return JSONResponse(status_code=503 if result["status"] == "unavailable" else 200, content=result)
-
-
-@app.get("/api/market-calendar")
-async def get_market_calendar():
-    data = await asyncio.to_thread(market_insights.calendar)
-    return {"status": "partial" if data["unavailable_sources"] else "success", "data": data}
-
-
-@app.get("/api/market-insights/major-holders/{ticker}")
-async def get_major_holders(ticker: str):
-    """Analyze the latest TDCC ownership distribution for one security."""
-    try:
-        data = await asyncio.to_thread(market_insights.major_holders, ticker)
-        return {"status": "success", "data": data}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except Exception as exc:
-        logger.exception("大戶持股資料讀取失敗")
-        raise HTTPException(status_code=502, detail="集保資料目前無法取得，請稍後再試") from exc
-
-
-@app.get("/api/market-insights/stock-snapshot/{ticker}")
-async def get_stock_snapshot(ticker: str):
-    """Return one stock's price, industry, ownership, and news context."""
-    try:
-        snapshot = await asyncio.to_thread(market_insights.stock_snapshot, ticker)
-    except ValueError:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "status": "error",
-                "code": "invalid_ticker",
-                "message": "請輸入有效的台股代號，例如 2330、2330.TW 或 6488.TWO",
-            },
-        )
-    except Exception:
-        logger.exception("個股決策摘要建立失敗")
-        return JSONResponse(
-            status_code=503,
-            content={
-                "status": "unavailable",
-                "code": "snapshot_unavailable",
-                "message": "個股決策摘要目前無法取得，請稍後再試",
-            },
-        )
-
-    if snapshot["status"] == "unavailable":
-        return JSONResponse(status_code=503, content=snapshot)
-    return snapshot
 
 @app.get("/trades")
 def get_trades(user: dict = Depends(_private_user)):
@@ -1462,7 +1207,7 @@ def get_trades(user: dict = Depends(_private_user)):
     return {"status": "success", "data": data}
 
 if os.path.isdir("static"):
-    app.mount("/static", StaticFiles(directory="static"), name="static")
+    app.mount("/static", StaticAssets(directory="static"), name="static")
 
 if __name__ == "__main__":
     import uvicorn

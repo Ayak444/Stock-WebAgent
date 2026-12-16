@@ -1,35 +1,20 @@
-import ast
-import asyncio
-import json
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-
-def load_snapshot_endpoint(service):
-    tree = ast.parse(Path("main.py").read_text(encoding="utf-8"))
-    function = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "get_stock_snapshot"
-    )
-    function.decorator_list = []
-    namespace = {
-        "asyncio": asyncio,
-        "JSONResponse": JSONResponse,
-        "logger": SimpleNamespace(exception=lambda *_args, **_kwargs: None),
-        "market_insights": service,
-    }
-    exec(
-        compile(ast.Module(body=[function], type_ignores=[]), "main.py", "exec"),
-        namespace,
-    )
-    return namespace["get_stock_snapshot"]
+import insights_api
 
 
 class StockSnapshotEndpointTests(unittest.TestCase):
+    def request_snapshot(self, service, ticker):
+        app = FastAPI()
+        app.include_router(insights_api.router)
+        with patch.object(insights_api, "market_insights", service), TestClient(app) as client:
+            return client.get(f"/api/market-insights/stock-snapshot/{ticker}")
+
     def test_success_and_partial_payloads_remain_200(self):
         for status in ("success", "partial"):
             service = SimpleNamespace(
@@ -41,17 +26,16 @@ class StockSnapshotEndpointTests(unittest.TestCase):
                     "warnings": [],
                 }
             )
-            endpoint = load_snapshot_endpoint(service)
-            result = asyncio.run(endpoint("2330.TW"))
-            self.assertEqual(result["status"], status)
+            response = self.request_snapshot(service, "2330.TW")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["status"], status)
 
     def test_invalid_ticker_is_sanitized_400(self):
         def invalid(_ticker):
             raise ValueError("internal validation detail")
 
-        endpoint = load_snapshot_endpoint(SimpleNamespace(stock_snapshot=invalid))
-        response = asyncio.run(endpoint("bad.ticker"))
-        payload = json.loads(response.body)
+        response = self.request_snapshot(SimpleNamespace(stock_snapshot=invalid), "bad.ticker")
+        payload = response.json()
         self.assertEqual(response.status_code, 400)
         self.assertEqual(payload["code"], "invalid_ticker")
         self.assertNotIn("internal validation detail", str(payload))
@@ -67,18 +51,16 @@ class StockSnapshotEndpointTests(unittest.TestCase):
             "warnings": [],
         }
         service = SimpleNamespace(stock_snapshot=lambda _ticker: payload)
-        endpoint = load_snapshot_endpoint(service)
-        response = asyncio.run(endpoint("2330"))
+        response = self.request_snapshot(service, "2330")
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(json.loads(response.body), payload)
+        self.assertEqual(response.json(), payload)
 
     def test_unexpected_failure_is_sanitized_503(self):
         def failed(_ticker):
             raise RuntimeError("secret upstream response")
 
-        endpoint = load_snapshot_endpoint(SimpleNamespace(stock_snapshot=failed))
-        response = asyncio.run(endpoint("2330"))
-        payload = json.loads(response.body)
+        response = self.request_snapshot(SimpleNamespace(stock_snapshot=failed), "2330")
+        payload = response.json()
         self.assertEqual(response.status_code, 503)
         self.assertEqual(payload["code"], "snapshot_unavailable")
         self.assertNotIn("secret upstream response", str(payload))
