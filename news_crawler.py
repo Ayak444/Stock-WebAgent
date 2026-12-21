@@ -3,6 +3,7 @@ import requests
 from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 import calendar
+import re
 from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Lock
 
@@ -20,10 +21,14 @@ HEADERS = {
 RSS_SOURCES = {
     "google_tw": {"name": "Google 新聞彙整（台股）", "url": "https://news.google.com/rss/search?q=%E5%8F%B0%E8%82%A1&hl=zh-TW&gl=TW&ceid=TW:zh-Hant", "emoji": "📰"},
     "yahoo_finance": {"name": "Yahoo 財經", "url": "https://tw.news.yahoo.com/rss/finance", "emoji": "📰"},
-    "investing": {"name": "Investing", "url": "https://tw.investing.com/rss/news.rss", "emoji": "💹"},
+    "ltn_business": {"name": "自由時報財經", "url": "https://news.ltn.com.tw/rss/business.xml", "emoji": "💹"},
     # 鉅亨網台股新聞 (如果原本的 API 失敗，可以考慮使用這個 RSS，但有時會被擋)
     # "cnyes_tw": {"name": "鉅亨網", "url": "https://news.cnyes.com/api/v3/news/category/tw_stock", "emoji": "🔔"}, 
 }
+
+
+# Legacy clients may still request the retired feed. Always credit the real publisher.
+SOURCE_ALIASES = {"investing": "ltn_business"}
 
 
 # Share only in-progress reads. Callers decide how long to wait and how many
@@ -56,10 +61,16 @@ def _article(entry, source_key, source_info):
     # 處理時間格式
     pub_time_str = ""
     pub_ts = 0
-    if hasattr(entry, 'published_parsed') and entry.published_parsed:
+    parsed = getattr(entry, "published_parsed", None)
+    # feedparser can silently interpret an unzoned timestamp as UTC.
+    if source_key == "ltn_business" and (not parsed or not re.search(
+        r"(?:[+-]\d{2}:?\d{2}|GMT|UTC|Z)\s*\Z", entry.get("published", ""), re.I
+    )):
+        raise ValueError("missing feed timestamp or timezone")
+    if parsed:
         # feedparser exposes published_parsed as a UTC time tuple.
         # timegm keeps the epoch stable regardless of the host timezone.
-        pub_ts = calendar.timegm(entry.published_parsed)
+        pub_ts = calendar.timegm(parsed)
         pub_time_str = datetime.fromtimestamp(pub_ts, timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M 台北')
 
     # 簡單清理 summary (移除 HTML 標籤)
@@ -84,6 +95,7 @@ class NewsCrawler:
     
     @staticmethod
     def fetch_rss(source_key: str, limit: int = 5, timeout: int = 10) -> list:
+        source_key = SOURCE_ALIASES.get(source_key, source_key)
         if source_key not in RSS_SOURCES:
             return []
             
@@ -123,10 +135,11 @@ class NewsCrawler:
         # Known sources and a fixed upstream timeout bound the shared registry.
         # Custom slices (including negative limits) keep the original fetch semantics.
         share = 0 < limit <= _SHARED_RSS_LIMIT and timeout == 4
+        keys = dict.fromkeys(SOURCE_ALIASES.get(key, key) for key in sources)
         futures = {
             key: (_submit_feed(key, timeout) if share else
                   NEWS_EXECUTOR.submit(NewsCrawler.fetch_rss, key, limit, timeout))
-            for key in sources if key in RSS_SOURCES
+            for key in keys if key in RSS_SOURCES
         }
         wait(futures.values(), timeout=deadline)
         feeds = {}

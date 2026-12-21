@@ -14,7 +14,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
 import requests
@@ -23,6 +23,7 @@ from news_crawler import NewsCrawler, RSS_SOURCES
 
 
 TDCC_DISTRIBUTION_URL = "https://openapi.tdcc.com.tw/v1/opendata/1-5"
+TWSE_MI_INDEX_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?type=ALLBUT0999&response=json"
 TWSE_DAILY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 TWSE_COMPANY_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
 TPEX_COMPANY_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
@@ -114,7 +115,7 @@ SECTION_METADATA = {
         "methodology": "單日漲跌幅 = 漲跌價差 ÷（收盤價 − 漲跌價差）× 100%",
     },
     "industry_context": {
-        "source": "臺灣證券交易所、證券櫃檯買賣中心 OpenAPI",
+        "source": "臺灣證券交易所、證券櫃檯買賣中心每日行情",
         "methodology": "普通股依官方產業別分組，以有效成分股單日漲跌幅等權計算",
     },
     "ownership": {
@@ -160,6 +161,84 @@ def _display_date(value: Any) -> str:
         year, month, day = raw.split("/")
         return f"{int(year) + 1911:04d}-{month}-{day}"
     return raw
+
+
+def _quote_date(raw: Any) -> str:
+    day = _display_date(raw)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        raise ValueError("invalid quote date")
+    if date.fromisoformat(day) > datetime.now(timezone(timedelta(hours=8))).date():
+        raise ValueError("future quote date")
+    return day
+
+
+def _quote_rows(rows, source):
+    """Normalize both OpenAPI tables and reject empty or mixed-session data."""
+    result = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        code = str(row.get("Code") or row.get("SecuritiesCompanyCode") or "").strip()
+        close = _number(row.get("ClosingPrice") or row.get("Close"))
+        change = _number(row.get("Change"), math.nan)
+        if not code or close <= 0:
+            continue
+        if not math.isfinite(change) or close <= change:
+            # A distribution day can still identify a security (notably ETFs).
+            # None makes the snapshot price unavailable and skips this move in rankings.
+            change = None
+        day = _quote_date(row.get("Date"))
+        if (result and day != result[0]["Date"]) or code in seen:
+            raise ValueError("ambiguous market quotes")
+        seen.add(code)
+        result.append({"Date": day, "Code": code, "Name": row.get("Name") or row.get("CompanyName"),
+                       "ClosingPrice": close, "Change": change, "source": source})
+    if not any(row["Change"] is not None for row in result):
+        raise ValueError("no usable market quotes")
+    return result
+
+
+def parse_twse_mi_index(payload):
+    """Read signed changes from the stock table, not the index summary."""
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        raise ValueError("unavailable TWSE report")
+    day = _quote_date(payload.get("date"))
+    required = ("證券代號", "證券名稱", "收盤價", "漲跌(+/-)", "漲跌價差")
+    tables = payload.get("tables")
+    if not isinstance(tables, list):
+        raise ValueError("missing TWSE tables")
+    matches = [table for table in tables if isinstance(table, dict)
+               and isinstance(table.get("fields"), list)
+               and all(table["fields"].count(key) == 1 for key in required)]
+    if len(matches) != 1 or not isinstance(matches[0].get("data"), list):
+        raise ValueError("ambiguous TWSE stock table")
+    table = matches[0]
+    title = re.search(r"(\d{3,4})年(\d{1,2})月(\d{1,2})日", str(table.get("title", "")))
+    if title:
+        year, month, number = map(int, title.groups())
+        if date(year + 1911 if year < 1911 else year, month, number).isoformat() != day:
+            raise ValueError("TWSE table date mismatch")
+
+    fields = table["fields"]
+    indices = [fields.index(key) for key in required]
+    rows = []
+    for values in table["data"]:
+        if not isinstance(values, list) or len(values) != len(fields):
+            continue
+        code, name, close, raw_sign, magnitude = (values[i] for i in indices)
+        # MI_INDEX separates the absolute change from its HTML-formatted sign.
+        sign = re.sub(r"</?p(?:\s[^>]*)?>", "", str(raw_sign)).strip()
+        change = _number(magnitude, math.nan)
+        if change < 0 or not (sign in ("+", "-") or (not sign and change == 0)):
+            change = math.nan  # X, ex-dividend or missing direction
+        rows.append({"Date": day, "Code": code, "Name": name, "ClosingPrice": close,
+                     "Change": -change if sign == "-" else change})
+    return _quote_rows(rows, "臺灣證券交易所 MI_INDEX")
+
+
+def _market_source(rows):
+    return "、".join(dict.fromkeys(row["source"] for row in rows if row.get("source"))) or "每日行情"
 
 
 def same_date_market_rows(datasets, target_date=None):
@@ -550,13 +629,15 @@ class MarketInsightsService:
         self._lock = threading.Lock()
         self._flights: Dict[str, _CacheFlight] = {}
 
-    def _cached(self, key: str, ttl: int, loader):
+    def _cached(self, key: str, ttl, loader):
         while True:
             now = time.monotonic()
             with self._lock:
                 cached = self._cache.get(key)
-                if cached and now - cached[0] < ttl:
-                    return cached[1]
+                if cached:
+                    lifetime = ttl(cached[1]) if callable(ttl) else ttl
+                    if now - cached[0] < lifetime:
+                        return cached[1]
                 flight = self._flights.get(key)
                 if flight is None:
                     flight = _CacheFlight()
@@ -586,42 +667,78 @@ class MarketInsightsService:
             flight.event.set()
         return value
 
-    def _json(self, url: str, timeout: int = SOURCE_TIMEOUT_SECONDS) -> List[Dict[str, Any]]:
+    def _fetch_json(self, url: str, timeout: int = SOURCE_TIMEOUT_SECONDS):
         with requests.Session() as session:
             session.headers.update(REQUEST_HEADERS)
             response = session.get(url, timeout=(3, timeout))
             response.raise_for_status()
-            payload = response.json()
+            return response.json()
+
+    def _json(self, url: str, timeout: int = SOURCE_TIMEOUT_SECONDS) -> List[Dict[str, Any]]:
+        payload = self._fetch_json(url, timeout)
         if not isinstance(payload, list):
             raise ValueError(f"Unexpected response from {url}")
         return payload
 
+    def _profiles(self, url):
+        rows = [row for row in self._json(url) if isinstance(row, dict)]
+        if url == TPEX_COMPANY_URL:
+            rows = normalize_tpex_companies(rows)
+        profiles = {}
+        for row in rows:
+            code = str(row.get("公司代號") or "").strip()
+            name = str(row.get("公司簡稱") or "").strip() or str(row.get("公司名稱") or "").strip()
+            if re.fullmatch(r"[0-9]{4,6}", code) and name:
+                profiles.setdefault(code, {**row, "公司代號": code, "公司簡稱": name})
+        if not profiles:
+            raise ValueError("empty company profile list")
+        return list(profiles.values())
+
     def _listed_companies(self) -> List[Dict[str, Any]]:
-        return self._cached("listed_companies", 6 * 3600, lambda: self._json(TWSE_COMPANY_URL))
+        return self._cached("listed_companies", 6 * 3600, lambda: self._profiles(TWSE_COMPANY_URL))
 
     def _tpex_companies(self) -> List[Dict[str, Any]]:
-        rows = self._cached(
-            "tpex_companies",
-            6 * 3600,
-            lambda: self._json(TPEX_COMPANY_URL),
+        rows = self._cached("tpex_companies", 6 * 3600, lambda: self._profiles(TPEX_COMPANY_URL))
+        if rows and "公司代號" not in rows[0]:
+            return normalize_tpex_companies(rows)
+        return rows
+
+    def stock_names(self):
+        profiles = self._parallel_resources(
+            {"上市": self._listed_companies, "上櫃": self._tpex_companies}, SNAPSHOT_DEADLINE_SECONDS
         )
-        return normalize_tpex_companies(rows)
+        names, counts = {}, {}
+        for market, (_, rows, _) in profiles.items():
+            before = len(names)
+            for row in rows or []:
+                names.setdefault(row["公司代號"], row["公司簡稱"])
+            counts[market] = len(names) - before
+        return {
+            "status": "success" if names else "unavailable",
+            "data": names,
+            "coverage": {
+                "included_markets": [key for key, count in counts.items() if count],
+                "excluded_markets": [key for key, count in counts.items() if not count],
+                "counts": counts,
+            },
+        }
 
     def _twse_daily(self) -> List[Dict[str, Any]]:
-        return self._cached("twse_daily", 10 * 60, lambda: self._json(TWSE_DAILY_URL))
+        def load():
+            try:
+                return parse_twse_mi_index(self._fetch_json(TWSE_MI_INDEX_URL, timeout=3))
+            except (requests.RequestException, ValueError):
+                return _quote_rows(self._json(TWSE_DAILY_URL, timeout=3),
+                                   "臺灣證券交易所 OpenAPI STOCK_DAY_ALL（備援）")
+
+        # Retry the primary promptly when the bulk OpenAPI file may still lag.
+        return self._cached("twse_daily", lambda rows: 60 if "備援" in rows[0]["source"] else 600, load)
 
     def _tpex_daily(self) -> List[Dict[str, Any]]:
-        rows = self._cached("tpex_daily", 10 * 60, lambda: self._json(TPEX_DAILY_URL))
-        return [
-            {
-                "Date": row.get("Date"),
-                "Code": row.get("Code") or row.get("SecuritiesCompanyCode"),
-                "Name": row.get("Name") or row.get("CompanyName"),
-                "ClosingPrice": row.get("ClosingPrice") or row.get("Close"),
-                "Change": row.get("Change"),
-            }
-            for row in rows
-        ]
+        source = "證券櫃檯買賣中心 OpenAPI"
+        rows = self._cached("tpex_daily", 10 * 60, lambda: _quote_rows(self._json(TPEX_DAILY_URL), source))
+        # Older cache entries contain the original TPEx English fields.
+        return rows if rows and rows[0].get("source") == source else _quote_rows(rows, source)
 
     def _holder_distribution(self) -> Dict[str, Dict[str, Any]]:
         return self._cached(
@@ -648,7 +765,7 @@ class MarketInsightsService:
             )
             for key, source_info in RSS_SOURCES.items():
                 source_name = str(source_info.get("name", key))
-                rows = fetched.get(key, [])
+                rows = recent_unique_news(fetched.get(key, []))
                 if rows:
                     items.extend(rows)
                     successful_sources.append(source_name)
@@ -660,7 +777,9 @@ class MarketInsightsService:
                 "successful_sources": successful_sources,
                 "unavailable_sources": unavailable_sources,
             }
-        bundle = self._cached("recent_news", 10 * 60, load)
+        bundle = self._cached(
+            "recent_news", lambda value: 60 if value["unavailable_sources"] else 600, load
+        )
         return {
             "items": [dict(row) for row in bundle["items"]],
             "successful_sources": list(bundle["successful_sources"]),
@@ -703,8 +822,7 @@ class MarketInsightsService:
             "market": "上市櫃普通股" if tpex_included else "、".join(coverage["included_markets"]) + "普通股（部分市場資料暫缺）",
             "ranking_method": "依各產業成分股單日漲跌幅等權平均排序",
             "items": rows,
-            "source": "、".join("臺灣證券交易所" if name == "上市" else "證券櫃檯買賣中心"
-                               for name in coverage["included_markets"]) + " OpenAPI",
+            "source": _market_source(daily),
         }
 
     def calendar(self) -> Dict[str, Any]:
@@ -748,11 +866,11 @@ class MarketInsightsService:
                       "as_of": coverage["as_of"], "coverage": coverage,
                       "market": "、".join(coverage["included_markets"]) or "資料暫缺",
                       "ranking_method": "同一交易日普通股漲跌幅等權平均",
-                      "source": "臺灣證券交易所、證券櫃檯買賣中心 OpenAPI"}
+                      "source": _market_source(daily)}
         trending = {"items": rank_trending_stocks(news.get("items", []), companies),
                     "article_count": len(news.get("items", [])),
                     "sources": news.get("successful_sources", []),
-                    "unavailable_sources": news.get("unavailable_sources", list(RSS_SOURCES)),
+                    "unavailable_sources": news.get("unavailable_sources", [v["name"] for v in RSS_SOURCES.values()]),
                     "ranking_method": "最近 72 小時有效新聞去重提及次數與跨來源權重"}
         errors = [key for key, value in (("industries", industries), ("trending", trending))
                   if not value["items"]]
@@ -787,6 +905,10 @@ class MarketInsightsService:
         }
         if not include_holders:
             del loaders["holders"]
+        return self._parallel_resources(loaders, deadline_seconds)
+
+    @staticmethod
+    def _parallel_resources(loaders, deadline_seconds):
         futures = {
             key: SNAPSHOT_EXECUTOR.submit(loader)
             for key, loader in loaders.items()
@@ -917,10 +1039,7 @@ class MarketInsightsService:
         )
         if calculated_price:
             price = _available_section("price", price_date, **calculated_price)
-            price["source"] = (
-                "臺灣證券交易所每日行情" if market == "上市"
-                else "證券櫃檯買賣中心每日行情"
-            )
+            price["source"] = price_row.get("source") or SECTION_METADATA["price"]["source"]
         else:
             price = _unavailable_section(
                 "price",
@@ -990,7 +1109,7 @@ class MarketInsightsService:
                     available_markets.append("臺灣證券交易所")
                 if "上櫃" in coverage["included_markets"] and resources["tpex_companies"][0]:
                     available_markets.append("證券櫃檯買賣中心")
-                industry_context["source"] = "、".join(available_markets) + " OpenAPI"
+                industry_context["source"] = _market_source(combined_daily)
                 industry_context["market_coverage"] = (
                     "上市櫃普通股" if len(available_markets) == 2
                     else "部分市場普通股"

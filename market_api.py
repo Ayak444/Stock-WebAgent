@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter
 
 from data_provider import DataProvider
+from market_insights import market_insights
 
 router = APIRouter()
 
@@ -38,5 +39,4 @@ def get_chips():
 
 @router.get("/api/stock_names")
 def get_stock_names():
-    from screener_engine import OPENAPI_CACHE
-    return {"status": "success", "data": OPENAPI_CACHE.get("mapping", {})}
+    return market_insights.stock_names()
