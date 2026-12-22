@@ -661,10 +661,26 @@ class MarketInsightsService:
 
     def __init__(self, names_seed=None) -> None:
         self._names = None
+        self._industry_seed = {}
+        self._seed_date = None
         self._names_refreshing = False
         self._names_due = 0.0
         if names_seed:
             markets = names_seed["markets"]
+            if names_seed.get("industries"):
+                self._seed_date = _quote_date(names_seed["captured_on"])
+                self._industry_seed = {
+                    market: {
+                        code: (markets[market][code], industry)
+                        for code, industry in codes.items()
+                        if re.fullmatch(r"[0-9]{4,6}", code)
+                        and code in markets.get(market, {})
+                        and code not in markets.get("上市" if market == "上櫃" else "上櫃", {})
+                        and industry in (*INDUSTRY_NAMES, "91")
+                    }
+                    for market, codes in names_seed["industries"].items()
+                    if market in ("上市", "上櫃")
+                }
             names = {code: name for entries in markets.values() for code, name in entries.items()}
             self._names = {
                 "status": "success", "data": names,
@@ -739,25 +755,36 @@ class MarketInsightsService:
                 profiles.setdefault(code, {**row, "公司代號": code, "公司簡稱": name})
         if not profiles:
             raise ValueError("empty company profile list")
-        # Reject truncated responses before they enter the shared six-hour cache.
+        # Without a classification fallback, never cache a truncated profile list.
+        # Seeded markets can keep valid live rows briefly for the ranking overlay.
         if self._names is not None:
             market = "上櫃" if url == TPEX_COMPANY_URL else "上市"
             expected = self._names["coverage"]["counts"].get(market, 0)
-            if len(profiles) < expected * 0.9:
+            if len(profiles) < expected * 0.9 and not self._industry_seed.get(market):
                 raise ValueError("truncated company profile list")
         return list(profiles.values())
 
+    def _profile_ttl(self, market, rows):
+        seed = self._industry_seed.get(market)
+        if seed and (len(rows) < len(seed) * 0.9 or any(
+            not str(row.get("產業別") or "").strip() for row in rows
+        )):
+            return 60
+        return 6 * 3600
+
     def _listed_companies(self) -> List[Dict[str, Any]]:
-        return self._cached("listed_companies", 6 * 3600, lambda: self._profiles(TWSE_COMPANY_URL))
+        return self._cached("listed_companies", lambda rows: self._profile_ttl("上市", rows),
+                            lambda: self._profiles(TWSE_COMPANY_URL))
 
     def _tpex_companies(self) -> List[Dict[str, Any]]:
-        rows = self._cached("tpex_companies", 6 * 3600, lambda: self._profiles(TPEX_COMPANY_URL))
+        rows = self._cached("tpex_companies", lambda rows: self._profile_ttl("上櫃", rows),
+                            lambda: self._profiles(TPEX_COMPANY_URL))
         if rows and "公司代號" not in rows[0]:
             return normalize_tpex_companies(rows)
         return rows
 
     def stock_names(self):
-        # The deployed singleton ships only public codes and names, never profiles.
+        # The name response never exposes the separate industry mappings.
         # The first response does not depend on either remote service.
         if self._names is None:
             return self._load_stock_names()
@@ -919,19 +946,10 @@ class MarketInsightsService:
         return dataset[code]
 
     def industry_performance(self, limit: int = 10) -> Dict[str, Any]:
-        quotes = self._market_resources({}, SNAPSHOT_DEADLINE_SECONDS)
-        daily = quotes["twse_daily"][1] or []
-        companies = self._listed_companies()
-        datasets = [("上市", daily)]
-        try:
-            tpex_daily = quotes["tpex_daily"][1]
-            if tpex_daily:
-                companies = companies + self._tpex_companies()
-                datasets.append(("上櫃", tpex_daily))
-        except (requests.RequestException, ValueError):
-            # Keep the listed-market ranking available during a TPEx outage.
-            pass
-        daily, coverage = same_date_market_rows(datasets)
+        resources = self._market_resources({
+            "listed_companies": self._listed_companies, "tpex_companies": self._tpex_companies,
+        }, SNAPSHOT_DEADLINE_SECONDS)
+        daily, companies, coverage = self._ranking_inputs(resources)
         tpex_included = len(coverage["included_markets"]) == 2
         rows = aggregate_industry_performance(daily, companies, limit=limit)
         date = _display_date(daily[0].get("Date")) if daily else ""
@@ -941,7 +959,7 @@ class MarketInsightsService:
             "market": "上市櫃普通股" if tpex_included else "、".join(coverage["included_markets"]) + "普通股（部分市場資料暫缺）",
             "ranking_method": "依各產業成分股單日漲跌幅等權平均排序",
             "items": rows,
-            "source": _market_source(daily),
+            "source": self._industry_source(daily, coverage),
         }
 
     def calendar(self) -> Dict[str, Any]:
@@ -968,24 +986,69 @@ class MarketInsightsService:
         today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
         return {**data, "items": [item for item in data["items"] if item["date"] >= today]}
 
-    def overview(self):
-        resources = self._snapshot_resources(SNAPSHOT_DEADLINE_SECONDS, include_holders=False)
-        datasets, companies = [], []
+    def _complete_profiles(self, resources):
+        """Enrich only this request. Never feed snapshot fields into the live profile cache."""
+        for market, key, daily in (("上市", "listed_companies", "twse_daily"),
+                                   ("上櫃", "tpex_companies", "tpex_daily")):
+            seed = self._industry_seed.get(market)
+            if not seed or key not in resources or not resources[daily][0]:
+                continue
+            rows = resources[key][1] or []
+            profiles = {row["公司代號"]: row for row in rows}
+            for quote in resources[daily][1]:
+                code = quote.get("Code")
+                if code not in seed:
+                    continue
+                live = profiles.get(code, {})
+                industry = str(live.get("產業別") or "").strip().zfill(2)
+                if industry in INDUSTRY_NAMES or industry == "91":
+                    continue
+                name, industry = seed[code]
+                profiles[code] = {**live, "公司代號": code, "產業別": industry,
+                                  "公司簡稱": live.get("公司簡稱") or quote.get("Name") or name,
+                                  "_profile_snapshot": self._seed_date}
+            if profiles:
+                resources[key] = (True, list(profiles.values()), False)
+
+    @staticmethod
+    def _industry_source(daily, coverage):
+        source = _market_source(daily)
+        for market, stamp in coverage.get("profile_snapshots", {}).items():
+            source += f"、{market}公司產業快照（{stamp}）"
+        return source
+
+    def _ranking_inputs(self, resources, target_date=None):
+        datasets, companies, snapshots = [], [], {}
+
         for name, daily_key, profile_key in (("上市", "twse_daily", "listed_companies"),
                                               ("上櫃", "tpex_daily", "tpex_companies")):
             if resources[profile_key][0]:
                 companies.extend(resources[profile_key][1])
             if resources[daily_key][0] and resources[profile_key][0]:
+                if self._industry_seed.get(name):
+                    classified = {row["公司代號"] for row in resources[profile_key][1]
+                                  if row.get("產業別")}
+                    if not any(q.get("Code") in classified for q in resources[daily_key][1]):
+                        continue
                 datasets.append((name, resources[daily_key][1]))
-        daily, coverage = same_date_market_rows(datasets)
+                if any(row.get("_profile_snapshot") for row in resources[profile_key][1]):
+                    snapshots[name] = self._seed_date
+        daily, coverage = same_date_market_rows(datasets, target_date)
+        coverage["profile_snapshots"] = {m: stamp for m, stamp in snapshots.items()
+                                         if m in coverage["included_markets"]}
         coverage["excluded_markets"] = [name for name in ("上市", "上櫃")
                                           if name not in coverage["included_markets"]]
+        return daily, companies, coverage
+
+    def overview(self):
+        resources = self._snapshot_resources(SNAPSHOT_DEADLINE_SECONDS, include_holders=False)
+        daily, companies, coverage = self._ranking_inputs(resources)
         news = resources["news"][1] or {}
         industries = {"items": aggregate_industry_performance(daily, companies),
                       "as_of": coverage["as_of"], "coverage": coverage,
                       "market": "、".join(coverage["included_markets"]) or "資料暫缺",
                       "ranking_method": "同一交易日普通股漲跌幅等權平均",
-                      "source": _market_source(daily)}
+                      "source": self._industry_source(daily, coverage)}
         trending = {"items": rank_trending_stocks(news.get("items", []), companies),
                     "article_count": len(news.get("items", [])),
                     "sources": news.get("successful_sources", []),
@@ -1037,10 +1100,19 @@ class MarketInsightsService:
             day = _display_date(listed[0].get("Date"))
             if day and (not otc or _display_date(otc[0].get("Date")) < day):
                 futures["report"] = SNAPSHOT_EXECUTOR.submit(self._tpex_for_session, day)
+        # Wait only briefly for seeded profiles once all other data has arrived.
+        # Running loaders can still fill the live cache for the next request.
+        profiles = {key: futures.pop(key) for key, market in (
+            ("listed_companies", "上市"), ("tpex_companies", "上櫃")
+        ) if key in futures and self._industry_seed.get(market)}
         result.update(self._collect(futures, deadline - time.monotonic()))
+        if profiles:
+            result.update(self._collect(profiles, min(0.15, deadline - time.monotonic())))
         report = result.pop("report", None)
         if report and report[1]:
             result["tpex_daily"] = report
+        if profiles:
+            self._complete_profiles(result)
         return result
 
     @staticmethod
@@ -1210,9 +1282,7 @@ class MarketInsightsService:
                 "industry_comparison_unavailable",
             )
         else:
-            combined_daily, coverage = same_date_market_rows(
-                [("上市", twse_daily), ("上櫃", tpex_daily)], price_date)
-            combined_companies = list(listed_companies) + list(tpex_companies)
+            combined_daily, combined_companies, coverage = self._ranking_inputs(resources, price_date)
             rankings = aggregate_industry_performance(
                 combined_daily,
                 combined_companies,
@@ -1246,7 +1316,7 @@ class MarketInsightsService:
                     available_markets.append("臺灣證券交易所")
                 if "上櫃" in coverage["included_markets"] and resources["tpex_companies"][0]:
                     available_markets.append("證券櫃檯買賣中心")
-                industry_context["source"] = _market_source(combined_daily)
+                industry_context["source"] = self._industry_source(combined_daily, coverage)
                 industry_context["market_coverage"] = (
                     "上市櫃普通股" if len(available_markets) == 2
                     else "部分市場普通股"
