@@ -44,6 +44,7 @@ from database import Database, DuplicateEmailError, RegistrationStoreError, Acco
 from backtest import Backtester, SUPPORTED_BACKTEST_DAYS
 from screener_engine import analyze_related_stocks
 from market_insights import market_insights, recent_unique_news
+from market_heatmap import warm_heatmap
 import insights_api
 import market_api
 import valuation_api
@@ -225,10 +226,45 @@ async def run_volume_alert_monitor():
 async def run_volume_alert_startup_catchup():
     return await volume_alert_monitor.run(trigger="startup_catchup")
 
+OVERVIEW_STARTUP_SECONDS = 3.0
+HEATMAP_REFRESH_SECONDS = 15 * 60
+
+
+async def _await_overview(deadline):
+    # get() joins the same live refresh as HTTP requests. A validated snapshot
+    # can release us early, and cancelling this waiter leaves the refresh alive.
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return
+    try:
+        await asyncio.wait_for(insights_api.overview_cache.get(), timeout=remaining)
+    except asyncio.TimeoutError:
+        logger.info("市場洞察仍在背景載入，服務先行開放")
+    except Exception:
+        logger.warning("市場洞察預載失敗，服務先行開放")
+
+
+async def _maintain_heatmap():
+    while True:
+        try:
+            await asyncio.to_thread(warm_heatmap, market_insights)
+        except Exception:
+            logger.warning("市場熱圖預載失敗，保留按需讀取")
+        # One pass at a time, including when an exchange responds slowly.
+        await asyncio.sleep(HEATMAP_REFRESH_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Release in reverse order, even on partial startup or a failed shutdown.
     async with AsyncExitStack() as cleanup:
+        on_render = os.getenv("RENDER") == "true" or bool(os.getenv("RENDER_GIT_COMMIT"))
+        if on_render:
+            deadline = asyncio.get_running_loop().time() + OVERVIEW_STARTUP_SECONDS
+            task = asyncio.create_task(insights_api.overview_cache.maintain())
+            cleanup.push_async_callback(_stop_market_warmup, task)
+            await asyncio.sleep(0)  # Start refresh and snapshot imports alongside app setup.
+
         async_provider = await get_async_provider()
         cleanup.push_async_callback(close_async_provider)
         cleanup.push_async_callback(shutdown_websocket_system)
@@ -240,15 +276,16 @@ async def lifespan(app: FastAPI):
         logger.info("✓ 異步任務隊列已啟動")
 
         await _schedule_jobs()
-        if os.getenv("RENDER") == "true" or os.getenv("RENDER_GIT_COMMIT"):
-            task = asyncio.create_task(insights_api.overview_cache.maintain())
-            cleanup.push_async_callback(_stop_overview_warmup, task)
-            await asyncio.sleep(0)  # Schedule both warm paths before accepting requests.
+        if on_render:
+            await _await_overview(deadline)
+            # Share the overview's quote cache without delaying the first request.
+            task = asyncio.create_task(_maintain_heatmap())
+            cleanup.push_async_callback(_stop_market_warmup, task)
         yield
     logger.info("✓ 應用清理完成")
 
 
-async def _stop_overview_warmup(task):
+async def _stop_market_warmup(task):
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
 
