@@ -668,7 +668,12 @@ class MarketInsightsService:
         if names_seed:
             markets = names_seed["markets"]
             if names_seed.get("industries"):
-                self._seed_date = _quote_date(names_seed["captured_on"])
+                try:
+                    self._seed_date = _quote_date(names_seed.get("captured_on"))
+                except ValueError:
+                    # A clock skew or invalid date must not prevent app startup.
+                    self._seed_date = None
+            if self._seed_date:
                 self._industry_seed = {
                     market: {
                         code: (markets[market][code], industry)
@@ -686,7 +691,7 @@ class MarketInsightsService:
                 "status": "success", "data": names,
                 "coverage": {"included_markets": list(markets), "excluded_markets": [],
                              "counts": {m: len(items) for m, items in markets.items()}},
-                "source": "official_snapshot", "captured_on": names_seed["captured_on"],
+                "source": "official_snapshot", "captured_on": names_seed.get("captured_on"),
             }
         self._cache: Dict[str, tuple[float, Any]] = {}
         self._lock = threading.Lock()
