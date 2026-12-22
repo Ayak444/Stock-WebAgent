@@ -47,3 +47,19 @@ class DawnThemeTests(unittest.TestCase):
             low, high = sorted((luminance(colors[fg]), luminance(colors[bg])))
             self.assertGreaterEqual((high + 0.05) / (low + 0.05), minimum, (fg, bg))
         self.assertIn("color: red, color0: green", asset("charts.js"))
+
+    def test_dawn_editorial_footer_and_about_button_contrast(self):
+        self.assertRegex(asset("index.html"), r'<footer class="editorial-footer">\s*<button class="btn-ghost"')
+        css = asset("workspace.css")
+        colors = dict(re.findall(r"--([\w-]+):\s*(#[0-9a-fA-F]{6})", css))
+        footer = re.search(r"\.editorial-footer\s*\{([^}]+)\}", css)[1]
+        self.assertIn("background:var(--twilight)", footer)
+        button = re.search(r"\.btn-ghost\s*\{([^}]+)\}", css)[1]
+        # White is a conservative upper bound for every point in the gradient behind the footer.
+        rgba = re.search(r"--twilight:\s*rgba\(([^)]+)\)", css)[1]
+        r, g, b, alpha = map(float, rgba.split(","))
+        lightest = "#" + bytes(round(c * alpha + 255 * (1 - alpha)) for c in (r, g, b)).hex()
+        for rule in (footer, button):
+            token = re.search(r"(?:^|;)\s*color:\s*var\(--([\w-]+)\)", rule)[1]
+            ratio = (luminance(colors[token]) + 0.05) / (luminance(lightest) + 0.05)
+            self.assertGreaterEqual(ratio, 4.5, token)
