@@ -37,7 +37,7 @@ html,body { overflow-x:clip }
 <script defer src="/static/insights.js?v=20261222"></script>
 <script defer src="/static/fundamentals.js?v=20261222"></script>
 <script defer src="/static/chat.js?v=20261222"></script>
-<script defer src="/static/market-tools.js?v=20261223"></script>
+<script defer src="/static/market-tools.js?v=20261224"></script>
 <script defer src="/static/app.js?v=20261222"></script>
 <script async fetchpriority="low" src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
 </head>
@@ -216,7 +216,7 @@ html,body { overflow-x:clip }
         <p class="tool-note" id="watch-status" role="status"></p>
         <div id="watch-rows"></div>
         <div class="tool-row watch-foot">
-          <p class="tool-note">收盤行情取自交易所，迷你走勢採 Yahoo Finance 最近 20 筆日線。日期分別標示。</p>
+          <p class="tool-note">收盤行情取自交易所，迷你走勢採最近 20 筆日線，來源與日期依個股標示。</p>
           <button class="btn-outline" data-route="volume-settings">成交量通知設定</button>
         </div>
       </div>
@@ -237,7 +237,7 @@ html,body { overflow-x:clip }
         <div class="tool-panel">
           <p id="compare-status" role="status"></p>
           <div id="compare-chart"></div>
-          <p class="tool-note">Yahoo Finance 日線　·　共同交易日，未還原權息。最大回撤依區間內收盤價相對先前高點計算。</p>
+          <p class="tool-note">僅比較共同交易日，未還原權息。日線來源依個股標示。最大回撤依區間內收盤價相對先前高點計算。</p>
         </div>
         <div id="compare-table"></div>
       </div>

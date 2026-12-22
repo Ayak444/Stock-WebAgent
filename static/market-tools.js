@@ -29,11 +29,11 @@ const activateMarketPage = (() => {
   async function request(key, force, read) {
     if (pending.has(key)) return pending.get(key);
     const hit = cache.get(key);
-    if (!force && hit && Date.now() - hit.at < ttl) return hit.value;
+    if (!force && hit && Date.now() < hit.expires) return hit.value;
     const task = read().then(value => {
       if (value) {
         if (cache.size >= 50) cache.delete(cache.keys().next().value);
-        cache.set(key, {at: Date.now(), value});
+        cache.set(key, {expires: Date.now() + (value.partial ? 15000 : ttl), value});
       }
       return value;
     }).catch(() => null).finally(() => pending.delete(key));
@@ -51,9 +51,9 @@ const activateMarketPage = (() => {
       return {...data, items, partial: result.status === 'partial'};
     });
   }
-  function daily(ticker, force = false) {
-    return request(ticker, force, async () => {
-      const data = await apiCall('/kline/' + ticker + '?days=180');
+  function daily(ticker, force = false, days = 180) {
+    return request(ticker + ':' + days, force, async () => {
+      const data = await apiCall('/kline/' + ticker + '?days=' + days);
       if (data?.status !== 'success' || !Array.isArray(data.candles)) return null;
       const prices = new Map();
       for (const row of data.candles) {
@@ -61,7 +61,9 @@ const activateMarketPage = (() => {
         const date = new Date(row.time * 1000 + 28800000).toISOString().slice(0, 10);
         prices.set(date, row.close);
       }
-      return prices.size ? prices : null;
+      const source = data.route?.source === 'twse' ? '證交所備援' :
+        data.route?.source === 'yahoo' ? 'Yahoo Finance' : '來源未提供';
+      return prices.size ? {prices, source} : null;
     });
   }
   function preparePicker(id, add) {
@@ -214,7 +216,8 @@ const activateMarketPage = (() => {
     for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
     return node;
   }
-  function sparkline(prices) {
+  function sparkline(history) {
+    const prices = history?.prices;
     if (!prices || prices.size < 2) return element('span', '日線暫缺', 'tool-note');
     const dates = [...prices.keys()].sort().slice(-20);
     const values = dates.map(date => prices.get(date));
@@ -225,7 +228,8 @@ const activateMarketPage = (() => {
       stroke:'currentColor', 'stroke-width':2, fill:'none'
     }));
     const wrap = element('div', '', tone(values.at(-1) - values[0]));
-    wrap.append(svg, element('small', '日線至 ' + dates.at(-1), 'tool-note'));
+    wrap.append(svg, element('small', '日線至 ' + dates.at(-1), 'tool-note'),
+      element('small', history.source, 'tool-note'));
     return wrap;
   }
 
@@ -332,8 +336,8 @@ const activateMarketPage = (() => {
     async function worker() {
       while (queue.length && version === watchVersion && !document.hidden && active === 'watchlist') {
         const {symbol, trend} = queue.shift();
-        const prices = await daily(symbol, force);
-        if (version === watchVersion) trend.replaceChildren(sparkline(prices));
+        const history = await daily(symbol, force);
+        if (version === watchVersion) trend.replaceChildren(sparkline(history));
       }
     }
     await Promise.all([worker(), worker()]);
@@ -421,7 +425,7 @@ const activateMarketPage = (() => {
     cancelAnimationFrame(plotFrame);
     if (plotWidth) plotFrame = requestAnimationFrame(drawComparison);
   }).observe(plot);
-  function metrics(symbol, prices, dates, index) {
+  function metrics(symbol, {prices, source}, dates, index) {
     const series = dates.map(date => prices.get(date));
     let high = 0, drawdown = 0;
     const changes = series.map(v => {
@@ -432,6 +436,7 @@ const activateMarketPage = (() => {
     const row = element('div', '', 'metric-row');
     const title = action(label(symbol), () => research(symbol), 'metric-name');
     title.style.color = color(index);
+    title.append(element('small', source, 'tool-note'));
     row.append(title);
     function cell(text, value, style = '') {
       const cell = element('div');
@@ -458,15 +463,16 @@ const activateMarketPage = (() => {
       return;
     }
     status.textContent = '正在比對交易日期…';
-    const sets = await Promise.all(compare.map(symbol => daily(symbol, force)));
+    const limit = Number(by('compare-period').value);
+    const days = limit === 120 ? 365 : 180;
+    const sets = await Promise.all(compare.map(symbol => daily(symbol, force, days)));
     if (version !== compareVersion) return;
     const missing = compare.filter((symbol,i) => !sets[i]);
     if (missing.length) {
       status.textContent = missing.map(label).join('、') + ' 日線暫缺，請更新或移除後再試。';
       return;
     }
-    const limit = Number(by('compare-period').value);
-    const dates = [...sets[0].keys()].filter(date => sets.every(set => set.has(date))).sort().slice(-limit);
+    const dates = [...sets[0].prices.keys()].filter(date => sets.every(set => set.prices.has(date))).sort().slice(-limit);
     if (dates.length < 2) {
       status.textContent = '共同交易日不足，請調整比較清單。';
       return;
