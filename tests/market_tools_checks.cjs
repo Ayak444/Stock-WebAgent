@@ -49,20 +49,53 @@ saved = '{"index":0,"groups":[{"name":"test","items":["bad"]}]}';
 assert.equal(ctx.readGroups().groups[0].items.length, 0);
 
 async function compareChecks() {
-  const series = [new Map([['A', 100], ['B', 80], ['D', 110]]), new Map([['A', 20], ['C', 60], ['D', 10]])];
+  const series = [new Map([[1, 100], [2, 80], [4, 110]]), new Map([[1, 20], [3, 60], [4, 10]])];
+  const compare = ['2330.TW', '6488.TWO'];
+  const requests = [], labels = [];
+  let now = 0;
+  const node = () => ({style: {}, append() {}});
   const context = {
-    compare: ['2330.TW', '6488.TWO'], compareVersion: 0, comparison: null,
-    plot: {replaceChildren() {}}, by: () => ({value: '20', replaceChildren() {}, append() {}}),
-    market: async () => null, daily: async symbol => series[context.compare.indexOf(symbol)],
-    action: () => ({style: {}}), element: () => ({append() {}}), color() {}, label() {},
-    tone() {}, pct() {}, fmt() {}, renderLegend() {}, drawComparison() {}
+    compare, compareVersion: 0, comparison: null,
+    Date: class extends Date { static now() { return now; } },
+    plot: {replaceChildren() {}}, by: () => ({value: '120', replaceChildren() {}, append() {}}),
+    async apiCall(url) {
+      requests.push(url);
+      if (url.startsWith('/api/')) {
+        return {status: 'partial', data: {period:'1d', items:[{ticker: compare[0], price: 110}]}};
+      }
+      const i = compare.findIndex(symbol => url.startsWith('/kline/' + symbol + '?'));
+      return {status: 'success', route: {source: i ? 'twse' : 'yahoo'},
+        candles: [...series[i]].map(([day, close]) => ({time: Date.UTC(2024, 0, day) / 1000, close}))};
+    },
+    action: node, svgNode: node, element(tag, text) {
+      if (tag === 'small') labels.push(text);
+      return node();
+    },
+    color() {}, label() {}, tone() {}, pct() {}, fmt() {}, renderLegend() {}, drawComparison() {}
   };
-  vm.runInNewContext(slice('function metrics(symbol,', "preparePicker('compare',"), context);
+  vm.runInNewContext(slice('const valid = ticker =>', 'const name = ticker =>') +
+    slice('const directory = new Map();', 'function preparePicker(') +
+    slice('function sparkline(history)', 'const storageKey =') +
+    slice('function metrics(symbol,', "preparePicker('compare',"), context);
+  await context.market();
+  now = 14999;
+  await context.market();
+  assert.equal(requests.length, 1);
+  now = 15000;
+  await context.market();
+  assert.equal(requests.length, 2);
+  requests.length = 0;
+  for (const symbol of compare) context.sparkline(await context.daily(symbol));
+  assert.deepEqual(requests, compare.map(symbol => '/kline/' + symbol + '?days=180'));
+  assert.ok(labels.includes('Yahoo Finance') && labels.includes('證交所備援'));
+  requests.length = labels.length = 0;
   await context.refreshCompare();
-  assert.deepEqual([...context.comparison.dates], ['A', 'D']);
+  assert.deepEqual(requests, compare.map(symbol => '/kline/' + symbol + '?days=365'));
+  assert.ok(labels.includes('Yahoo Finance') && labels.includes('證交所備援'));
+  assert.deepEqual([...context.comparison.dates], ['2024-01-01', '2024-01-04']);
   assert.deepEqual(context.comparison.series.map(s => Math.round(s.changes[1])), [10, -50]);
-  series[1].delete('D');
-  await context.refreshCompare();
+  series[1].delete(4);
+  await context.refreshCompare(true);
   assert.equal(context.comparison, null);
 }
 
