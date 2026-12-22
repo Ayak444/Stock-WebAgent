@@ -146,3 +146,24 @@ class BootstrapTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cache.cached_only()["cache"]["age_seconds"], seconds-1)
                 monotonic.return_value = 1
                 self.assertIsNone(cache.cached_only())
+
+    def test_disk_snapshot_is_public_atomic_and_keeps_the_last_good_revision(self):
+        with TemporaryDirectory() as tmp, patch.object(boot, "datetime", wraps=datetime) as clock, \
+                patch.object(boot, "DISK_FILE", Path(tmp) / "runtime.json"):
+            clock.now.return_value = NOW
+            first = snapshot()
+            first["cache"]["diagnostics"] = "internal"
+            self.assertTrue(boot.save_disk(first))
+            self.assertEqual(boot.load_disk(), snapshot())
+            self.assertFalse(boot.save_disk(snapshot(11)))
+            self.assertFalse(boot.save_disk(snapshot(180)))
+            invalid = snapshot(5)
+            invalid["data"]["trending"]["private"] = "unexpected"
+            self.assertFalse(boot.save_disk(invalid))
+            with patch.object(boot.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    boot.save_disk(snapshot(1))
+            self.assertEqual(boot.load_disk(), snapshot())
+            self.assertEqual(list(Path(tmp).iterdir()), [boot.DISK_FILE])
+            boot.DISK_FILE.write_bytes(b"{")
+            self.assertIsNone(boot.load_disk())
