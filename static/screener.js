@@ -140,42 +140,43 @@ async function drawScreenerCharts(data, version) {
     screenerCharts.push(myChart);
     const nodes = [], links = [], seenNodes = new Set();
     const centerName = item.target.ticker + ' ' + (item.target.name || '');
-    nodes.push({ name: centerName, symbolSize: 60, itemStyle: { color: '#f97316', shadowBlur: 20, shadowColor: 'rgba(249,115,22,0.4)' } });
+    nodes.push({ name: centerName, symbolSize: 60, itemStyle: { color: dawnChart.peach, borderColor: dawnChart.text, borderWidth: 2 } });
     seenNodes.add(centerName);
 
     if (item.supply_chain) {
       (item.supply_chain.upstream || []).forEach(x => {
-        if (!seenNodes.has(x)) { nodes.push({ name: x, symbolSize: 44, itemStyle: { color: '#22c55e' } }); seenNodes.add(x); }
+        if (!seenNodes.has(x)) { nodes.push({ name: x, symbolSize: 44, itemStyle: { color: dawnChart.sky } }); seenNodes.add(x); }
         links.push({ source: x, target: centerName, value: '上游原料' });
       });
       (item.supply_chain.midstream || []).forEach(x => {
-        if (!seenNodes.has(x)) { nodes.push({ name: x, symbolSize: 44, itemStyle: { color: '#3b82f6' } }); seenNodes.add(x); }
+        if (!seenNodes.has(x)) { nodes.push({ name: x, symbolSize: 44, itemStyle: { color: dawnChart.lavender } }); seenNodes.add(x); }
         if (x !== centerName) links.push({ source: x, target: centerName, value: '同業中游' });
       });
       (item.supply_chain.downstream || []).forEach(x => {
-        if (!seenNodes.has(x)) { nodes.push({ name: x, symbolSize: 44, itemStyle: { color: '#a855f7' } }); seenNodes.add(x); }
+        if (!seenNodes.has(x)) { nodes.push({ name: x, symbolSize: 44, itemStyle: { color: dawnChart.pink } }); seenNodes.add(x); }
         links.push({ source: centerName, target: x, value: '下游客戶' });
       });
     }
     (item.evaluated_stocks || []).forEach(s => {
       const sName = s.ticker + ' ' + (s.name || '');
       if (!seenNodes.has(sName)) {
-        nodes.push({ name: sName, symbolSize: 32, itemStyle: { color: '#64748b' } });
+        nodes.push({ name: sName, symbolSize: 32, itemStyle: { color: dawnChart.edge } });
         seenNodes.add(sName);
         links.push({ source: centerName, target: sName, value: '產業關聯' });
       }
     });
 
     myChart.setOption({
-      backgroundColor: 'transparent',
-      tooltip: { trigger: 'item', renderMode: 'richText', formatter: params => String(params.name ?? ''), backgroundColor: 'rgba(15,23,42,0.95)', borderColor: '#334155', textStyle: { color: '#e2e8f0' } },
+      backgroundColor: dawnChart.panel,
+      tooltip: { trigger: 'item', renderMode: 'richText', formatter: params => String(params.name ?? ''),
+        backgroundColor: dawnChart.panel, borderColor: dawnChart.lavender, textStyle: { color: dawnChart.text } },
       series: [{
         type: 'graph', layout: 'force', roam: true, draggable: true,
         edgeSymbol: ['none', 'arrow'], edgeSymbolSize: [4, 7],
-        label: { show: true, position: 'right', color: '#e2e8f0', fontSize: 10 },
+        label: { show: true, position: 'right', color: dawnChart.text, fontSize: 12, textBorderColor: dawnChart.panel, textBorderWidth: 3 },
         force: { repulsion: 450, edgeLength: 120, gravity: 0.1 },
         data: nodes, links: links,
-        lineStyle: { color: 'rgba(255,255,255,0.1)', width: 1.5, curveness: 0.1 }
+        lineStyle: { color: dawnChart.edge, opacity: 1, width: 1.5, curveness: 0.1 }
       }]
     });
   });

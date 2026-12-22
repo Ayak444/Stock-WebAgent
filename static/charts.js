@@ -1,6 +1,12 @@
 // ============================
 // K-LINE CHART
 // ============================
+// ECharts paints to canvas, where CSS custom properties cannot be resolved.
+const dawnChart = {
+  panel: '#18294B', text: '#FFF9F4', muted: '#D1DBF7', edge: '#859BC9', grid: '#374F7A',
+  peach: '#FFD5AE', lavender: '#E2D8FF', pink: '#FFBDD1', sky: '#84D9FF'
+};
+
 // One in-flight download for both chart surfaces. Data requests never wait
 // for this dependency. A failed load can be retried by the next explicit action.
 let chartDownload = null;
@@ -334,7 +340,8 @@ function updateSubChart(resetZoom = false) {
   const indicator = document.getElementById('sub-indicator-select').value;
   const dates = bars.map(bar => bar.date);
   const stats = klineIndicators(bars);
-  const red = '#ff787b', green = '#45d9a2', cyan = '#74d9fa', gold = '#ffcc71', purple = '#c8a5ff';
+  const red = '#FF8589', green = '#55DDA6';
+  const {sky, peach, lavender, pink} = dawnChart;
   const note = [`${{day:'日', week:'週', month:'月'}[frame]}線 · ${bars.length} 根`];
   if (frame !== 'day') note.push('按區間內日線彙整，首尾可能不足整期');
   const levels = [];
@@ -350,10 +357,10 @@ function updateSubChart(resetZoom = false) {
     name: 'K 線', type: 'candlestick', barMaxWidth: 28,
     data: bars.map(b => [b.open, b.close, b.low, b.high]),
     itemStyle: {color: red, color0: green, borderColor: red, borderColor0: green},
-    markPoint: {silent: true, symbol: 'circle', symbolSize: 10, itemStyle: {color: gold},
+    markPoint: {silent: true, symbol: 'circle', symbolSize: 10, itemStyle: {color: pink},
       label: {show: false}, data: anchor ? [anchor] : []},
     markLine: {silent: true, symbol: ['none','none'], label: {show: false},
-      lineStyle: {type: 'dashed', color: gold, width: 1.5},
+      lineStyle: {type: 'dashed', color: pink, width: 1.5},
       data: [...levels, ...lines.map(([a,b]) => [{...a, lineStyle: {type: 'solid', width: 2}}, b])]}
   }];
   function line(name, data, color, axis = 0, dashed = false) {
@@ -365,28 +372,28 @@ function updateSubChart(resetZoom = false) {
       data: values.map((value, i) => ({value, itemStyle: {color: positive(i) ? red : green, opacity: 0.75}}))});
   }
   if (overlays.has('ma')) {
-    line('MA5', stats.ma5, gold);
-    line('MA20', stats.ma20, cyan);
-    line('MA60', stats.ma60, purple);
+    line('MA5', stats.ma5, peach);
+    line('MA20', stats.ma20, sky);
+    line('MA60', stats.ma60, lavender);
     const unavailable = [5, 20, 60].filter(period => bars.length < period);
     if (unavailable.length) note.push(unavailable.map(n => 'MA' + n).join('、') + ' 期數不足');
   }
   if (overlays.has('boll')) {
-    if (!overlays.has('ma')) line('MA20', stats.ma20, cyan);
-    line('布林上軌', stats.upper, cyan, 0, true);
-    line('布林下軌', stats.lower, cyan, 0, true);
+    if (!overlays.has('ma')) line('MA20', stats.ma20, sky);
+    line('布林上軌', stats.upper, sky, 0, true);
+    line('布林下軌', stats.lower, sky, 0, true);
     if (bars.length < 20) note.push('布林通道至少需 20 根');
   }
   if (indicator === 'macd') {
     histogram('柱狀差', stats.hist, i => stats.hist[i] >= 0);
-    line('MACD', stats.macd, cyan, 1);
-    line('Signal', stats.signal, gold, 1);
+    line('MACD', stats.macd, sky, 1);
+    line('Signal', stats.signal, peach, 1);
   } else if (indicator === 'kd') {
-    line('K', stats.k, cyan, 1);
-    line('D', stats.d, gold, 1);
+    line('K', stats.k, sky, 1);
+    line('D', stats.d, peach, 1);
     if (stats.k.at(-1) == null) note.push('KD 需 9 根且有高低價差');
   } else if (indicator === 'rsi') {
-    line('RSI 14', stats.rsi, purple, 1);
+    line('RSI 14', stats.rsi, lavender, 1);
     series.at(-1).markLine = {silent: true, symbol: ['none','none'], label: {show: false},
       data: [{yAxis: 30, lineStyle: {color: green}}, {yAxis: 70, lineStyle: {color: red}}]};
     if (bars.length < 15) note.push('RSI 至少需 15 根');
@@ -413,11 +420,12 @@ function updateSubChart(resetZoom = false) {
   const bounded = ['kd', 'rsi'].includes(indicator);
   const compact = new Intl.NumberFormat('zh-TW', {notation: 'compact', maximumFractionDigits: 1});
   klineChart.setOption({
-    animation: false, backgroundColor: 'transparent',
+    animation: false, backgroundColor: dawnChart.panel,
     axisPointer: {link: [{xAxisIndex: 'all'}]},
     tooltip: {trigger: 'axis', confine: true, showContent: !drawing, renderMode: 'richText',
-      axisPointer: {type: 'cross', crossStyle: {color: '#a3b8cc'}},
-      backgroundColor: '#091422', borderColor: '#41536e', textStyle: {color: '#f0f6ff', fontSize: 12},
+      axisPointer: {type: 'cross', crossStyle: {color: lavender}, lineStyle: {color: lavender},
+        label: {backgroundColor: peach, color: dawnChart.panel}},
+      backgroundColor: dawnChart.panel, borderColor: lavender, textStyle: {color: dawnChart.text, fontSize: 12},
       formatter: rows => {
         const active = rows.find(r => r.seriesIndex === 0) || rows[0];
         if (!active) return '';
@@ -426,23 +434,24 @@ function updateSubChart(resetZoom = false) {
         return [active.axisValue, ...values].join('\n');
       }},
     legend: {type: 'scroll', top: 2, left: 14, right: 14, itemWidth: 15, itemHeight: 8, selectedMode: false,
-      textStyle: {color: '#c4d6e8'}, pageTextStyle: {color: cyan}, pageIconColor: cyan,
+      textStyle: {color: dawnChart.text}, pageTextStyle: {color: peach}, pageIconColor: peach,
       data: series.filter(s => s.type === 'line' && s.data.at(-1) != null).map(s => s.name)},
     grid: [{top: 45, left: 57, right: 18, height: '48%'}, {top: '67%', left: 57, right: 18, height: '19%'}],
     xAxis: [0, 1].map(gridIndex => ({
-      type: 'category', data: dates, gridIndex, boundaryGap: true, axisLine: {lineStyle: {color: '#41536e'}},
-      axisLabel: {show: !gridIndex, color: '#a3b8cc', fontSize: 11, hideOverlap: true,
+      type: 'category', data: dates, gridIndex, boundaryGap: true, axisLine: {lineStyle: {color: dawnChart.edge}},
+      axisLabel: {show: !gridIndex, color: dawnChart.muted, fontSize: 11, hideOverlap: true,
         formatter: date => frame === 'month' ? date.slice(0, 7) : date.slice(5)}
     })),
     yAxis: [0, 1].map(gridIndex => ({
-      scale: true, gridIndex, splitNumber: gridIndex ? 2 : 5, splitLine: {lineStyle: {color: '#293f55'}},
-      axisLabel: {color: '#a3b8cc', fontSize: 11, formatter: n => Math.abs(n) >= 10000 ? compact.format(n) : String(+n.toFixed(2))},
+      scale: true, gridIndex, splitNumber: gridIndex ? 2 : 5, splitLine: {lineStyle: {color: dawnChart.grid}},
+      axisLabel: {color: dawnChart.muted, fontSize: 11, formatter: n => Math.abs(n) >= 10000 ? compact.format(n) : String(+n.toFixed(2))},
       ...(gridIndex && bounded ? {min: 0, max: 100} : {})
     })),
     dataZoom: [
       {...windowRange, type: 'inside', disabled: drawing, zoomOnMouseWheel: 'ctrl'},
-      {...windowRange, type: 'slider', bottom: 14, height: 28, borderColor: '#41536e',
-        backgroundColor: '#101f30', fillerColor: 'rgba(116,217,250,.12)', handleStyle: {color: cyan}, textStyle: {color: '#c4d6e8'}}
+      {...windowRange, type: 'slider', bottom: 14, height: 28, borderColor: dawnChart.edge,
+        backgroundColor: dawnChart.panel, fillerColor: 'rgba(226,216,255,.16)',
+        handleStyle: {color: peach, borderColor: peach}, textStyle: {color: dawnChart.text}}
     ],
     series
   }, {notMerge: true});
