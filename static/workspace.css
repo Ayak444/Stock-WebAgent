@@ -266,3 +266,25 @@ body,.app .content { background:var(--navy); color:var(--paper); font-variant-nu
 @media(forced-colors:active) {
   .app select:not([multiple]) {appearance:auto;background-image:none;padding-inline-end:4px}
 }
+/* Reserve the desktop board footprint only during the initial read and refresh.
+   Failed requests replace the loading paragraph or re-enable the refresh action. */
+@media(min-width:769px) {
+  #page-war #rankings-content > .home-empty:only-child {
+    display:grid;
+    place-items:center;
+    min-height:408px;
+    border:1px solid var(--rule);
+    border-radius:10px;
+    background:var(--surface);
+    color:var(--ink);
+  }
+  @container (max-width:1050px) {
+    #page-war #rankings-content > .home-empty:only-child {min-height:712px}
+  }
+  @container (max-width:620px) {
+    #page-war #rankings-content > .home-empty:only-child {min-height:984px}
+  }
+  #page-war .home-section-heading:has(#btn-home-overview:disabled) + .home-overview-grid .card-body,
+  #page-war .home-overview-grid .card-body:has(> .home-empty:only-child) {min-height:680px}
+  #page-war #watch-home-quotes:not(:has(.quote-cell)) {min-height:104px}
+}
