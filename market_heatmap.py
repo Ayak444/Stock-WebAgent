@@ -1,21 +1,24 @@
 """Cross-sectional common-stock prices, using one market report per exchange."""
 from calendar import monthrange
 from datetime import date, timedelta
+from functools import partial
 from typing import Literal
 
 from market_insights import (
     INDUSTRY_NAMES, TPEX_OTC_URL, TWSE_MI_INDEX_URL, _number, _quote_date,
-    calculate_price_change, parse_tpex_otc, parse_twse_mi_index,
+    calculate_price_change,
+)
+from market_history import (
+    calendar_days, calendar_url, parse_report, read_local, report_url, save_local, store_daily,
 )
 
 Period = Literal["1d", "5d", "1m", "ytd"]
-SESSIONS_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json&date={:%Y%m%d}"
 MARKETS = (("上市", "TW", "twse_daily", "listed_companies"),
            ("上櫃", "TWO", "tpex_daily", "tpex_companies"))
 
 
-def _sessions(service, target):
-    report = service._fetch_json(SESSIONS_URL.format(target), timeout=3)
+def _fetch_sessions(service, target):
+    report = service._fetch_json(calendar_url(target), timeout=3)
     if not isinstance(report, dict) or report.get("stat") != "OK":
         raise ValueError("no trading calendar")
     rows = report.get("data")
@@ -39,29 +42,87 @@ def _base_date(service, period, as_of):
             raise ValueError("calendar missing latest session")
         if len(sessions) < 6:
             sessions = _sessions(service, prior) + sessions
+        if len(sessions) < 6:
+            raise ValueError("insufficient trading calendar")
         return sessions[-6].isoformat()
     target = (date(day.year - 1, 12, 31) if period == "ytd" else
               prior.replace(day=min(day.day, monthrange(prior.year, prior.month)[1])))
     sessions = _sessions(service, target)
     if not sessions:
         sessions = _sessions(service, target.replace(day=1) - timedelta(days=1))
+    if not sessions:
+        raise ValueError("no prior session")
     return sessions[-1].isoformat()
 
 
-def _history(service, period, as_of):
-    """Validate the requested date independently on both exchanges."""
-    day = _base_date(service, period, as_of)
-    reports = service._parallel_resources({
-        "上市": lambda: parse_twse_mi_index(service._fetch_json(
-            TWSE_MI_INDEX_URL + "&date=" + day.replace("-", ""), timeout=3)),
-        "上櫃": lambda: parse_tpex_otc(service._fetch_json(
-            TPEX_OTC_URL.format(day.replace("-", "/")), timeout=3), day),
-    }, 5)
-    closes = {}
-    for market, (ok, rows, _) in reports.items():
-        if ok and rows and all(row["Date"] == day for row in rows):
-            closes[market] = {row["Code"]: row["ClosingPrice"] for row in rows}
-    return day, closes
+def _sessions(service, target):
+    observed = calendar_days(target)
+    if observed is not None:
+        return observed
+
+    def load():
+        try:
+            return _fetch_sessions(service, target)
+        except (LookupError, ValueError, TypeError, TimeoutError, OSError):
+            return None
+
+    result = _dated_cache(service, "calendar", target.isoformat(), load)
+    if result is None:
+        raise ValueError("calendar unavailable")
+    return result
+
+
+def _dated_cache(service, namespace, day, load):
+    # Each live quote date can add at most one slot per namespace. Prune older
+    # entries on insertion without discarding in-flight provider requests.
+    prefix = "heatmap:" + namespace + ":"
+    key = prefix + day
+    with service._lock:
+        if key not in service._cache:
+            keys = sorted(k for k in service._cache if k.startswith(prefix))
+            for old in keys[:-7]:
+                service._cache.pop(old, None)
+    return service._cached(key, lambda result: 86400 if result is not None else 30, load)
+
+
+def _get_report(service, market, day):
+    def load():
+        url = report_url(market, day)
+        try:
+            closes = parse_report(market, day, service._fetch_json(url, timeout=3))
+        except (ValueError, TypeError, LookupError, OSError, TimeoutError):
+            return None
+        record = {"day": day, "market": market, "source": url, "closes": closes}
+        save_local(record)
+        return record, "live"
+
+    return _dated_cache(service, market, day, load)
+
+
+def _history(service, day):
+    """Fetch only missing exchange/day pairs and never substitute another session."""
+    # A blocked quote pool must not delay local snapshots. Only misses enqueue
+    # upstream work. A late successful request still updates memory and disk.
+    reports, pending = {}, {}
+    for market, *_ in MARKETS:
+        record, kind = read_local(market, day)
+        if record is not None:
+            reports[market] = (True, (record, kind), False)
+        else:
+            pending[market] = partial(_get_report, service, market, day)
+    if pending:
+        reports.update(service._parallel_resources(pending, 0.75 if reports else 2))
+    closes, details = {}, {}
+    for market, (_, result, timeout) in reports.items():
+        if result is None:
+            details[market] = {"source": report_url(market, day), "count": 0,
+                               "reason": "timeout" if timeout else "invalid_or_unavailable_report"}
+            continue
+        record, kind = result
+        closes[market] = record["closes"]
+        details[market] = {"source": record["source"], "origin": kind,
+                           "day": record["day"], "count": len(record["closes"])}
+    return closes, details
 
 
 def _shares(service, market, quote, profile, coverage):
@@ -88,18 +149,16 @@ def _build(service, period):
     }, 6)
     daily, _, coverage = service._ranking_inputs(resources)
     day = coverage["as_of"]
-    base, history = None, {}
+    base, history, details = None, {}, {}
     if day and period != "1d":
-        # One bounded slot per period. A session advance always invalidates it.
-        key = "heatmap-history:" + period
         try:
-            base, history = service._cached(
-                key, lambda value: (3600 if len(value[2]) == 2 else 30) if value[0] == day else 0,
-                lambda: (day, *_history(service, period, day)),
-            )[1:]
+            base = _base_date(service, period, day)
         except (LookupError, ValueError, TypeError, TimeoutError, OSError):
-            # Never substitute a daily change for missing historical prices.
-            pass
+            details = {market: {"count": 0, "reason": "calendar_unavailable"} for market, *_ in MARKETS}
+        else:
+            history, details = _history(service, base)
+    coverage["history"] = details
+    coverage["comparable_counts"] = {}
 
     items = []
     coverage.update(counts={}, share_snapshots={}, missing_shares=0, missing_change=0,
@@ -109,7 +168,8 @@ def _build(service, period):
         if market not in coverage["included_markets"]:
             continue
         profiles = {row["公司代號"]: row for row in resources[profile_key][1]}
-        count = 0
+        store_daily(service, market, day, resources[daily_key][1])
+        count = comparable = 0
         for row in resources[daily_key][1]:
             code = row["Code"]
             if row["Date"] != day or code not in profiles:
@@ -133,6 +193,8 @@ def _build(service, period):
                 coverage["missing_shares"] += 1
             if change is None:
                 coverage["missing_change"] += 1
+            elif shares:
+                comparable += 1
             count += 1
             items.append({
                 "ticker": f"{code}.{suffix}", "market": market, "industry": industry,
@@ -141,15 +203,19 @@ def _build(service, period):
                 "shares_as_of": stamp, "volume": row.get("Volume"), "turnover": row.get("Turnover"),
             })
         coverage["counts"][market] = count
+        coverage["comparable_counts"][market] = comparable
+        if period != "1d" and market in history and not comparable:
+            details[market]["reason"] = "no_comparable_stocks"
+            coverage["missing_history"].append(market)
 
     status = "success"
-    if coverage["excluded_markets"] or coverage["missing_history"] or not all(coverage["counts"].values()):
+    if coverage["excluded_markets"] or coverage["missing_history"] or not all(coverage["comparable_counts"].values()):
         status = "partial"
     if not any(item["change_pct"] is not None and item["market_cap"] for item in items):
         status = "unavailable"
     source = service._industry_source(daily, coverage) + "、公開資訊觀測站公司基本資料"
     if period != "1d":
-        source += "、證交所交易日與兩市歷史收盤行情（未還原權息）"
+        source += "、證交所 FMTQIK 交易日、歷史收盤行情（未還原權息）"
     return {"status": status, "data": {
         "period": period, "as_of": day, "base_date": base, "coverage": coverage,
         "source": source, "weight": "market_cap", "items": items,
@@ -160,3 +226,9 @@ def heatmap(service, period: Period):
     return service._cached("heatmap:" + period,
                            lambda value: 60 if value["status"] == "success" else 15,
                            lambda: _build(service, period))
+
+
+def warm_heatmap(service):
+    """Run from an off-loop maintenance worker after startup and market close."""
+    for period in ("1d", "5d", "1m", "ytd"):
+        heatmap(service, period)
