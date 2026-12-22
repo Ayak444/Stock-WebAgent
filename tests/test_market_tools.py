@@ -177,6 +177,35 @@ class HeatmapTests(unittest.TestCase):
                 self.service._fetch_json.assert_called_once()
                 self.assertIn("FMTQIK", self.service._fetch_json.call_args.args[0])
 
+    def test_five_day_anchor_retries_lagging_seed_and_calendar_after_cooldown(self):
+        observed = [datetime(2024, 1, day).date() for day in (8, 9, 10, 11, 12, 15, 16)]
+        complete = [[day.isoformat()] for day in observed]
+        lagging = {"stat": "OK", "data": complete[:-1]}
+        self.service._fetch_json = Mock(side_effect=[lagging, lagging, {"stat": "OK", "data": complete}])
+        with patch.object(market, "time") as clock, patch.object(heat, "calendar_days") as seed:
+            clock.monotonic.return_value = 0
+            # A monthly lookup may use the previous session and cache it under January 16.
+            seed.return_value = None
+            self.assertEqual(heat._base_date(self.service, "1m", "2024-02-16"), "2024-01-15")
+            self.service._fetch_json.assert_called_once()
+
+            # Neither the cached cutoff nor the seed includes the actual quote date.
+            seed.return_value = observed[:-1]
+            for second in (0, 29):
+                clock.monotonic.return_value = second
+                with self.assertRaises(ValueError):
+                    heat._base_date(self.service, "5d", "2024-01-16")
+                self.assertEqual(self.service._fetch_json.call_count, 2)
+
+            clock.monotonic.return_value = 31
+            self.assertEqual(heat._base_date(self.service, "5d", "2024-01-16"), "2024-01-09")
+            self.assertEqual(self.service._fetch_json.call_count, 3)
+            # The recovered session is reusable and remains separate from the historical cutoff.
+            seed.return_value = None
+            self.assertEqual(heat._base_date(self.service, "5d", "2024-01-16"), "2024-01-09")
+            self.assertEqual(heat._base_date(self.service, "1m", "2024-02-16"), "2024-01-15")
+            self.assertEqual(self.service._fetch_json.call_count, 3)
+
     def test_five_sessions_cross_year_with_holiday(self):
         def month_report(url, timeout):
             days = (["2024-01-02", "2024-01-03"] if "202401" in url else
