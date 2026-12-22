@@ -1,6 +1,6 @@
 // Cache only a dedicated public offline document.
 // All API calls, login, charts and other navigations bypass the worker.
-const version = 'market-offline-v1';
+const version = 'market-offline-v2';
 const fallback = '/static/offline.html';
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(version).then(cache => cache.add(new Request(fallback, {

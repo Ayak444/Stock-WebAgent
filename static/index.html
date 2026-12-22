@@ -5,24 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="股金往來 — 台股日線、策略回測、新聞摘要與可降級的 AI 分析；資料與分析不構成投資建議">
 <title>市場總覽 - 股金往來</title>
-<link rel="manifest" href="/static/market.webmanifest">
+<link rel="manifest" href="/static/market.webmanifest?v=20261226">
 <link rel="apple-touch-icon" href="/static/market-192.png">
-<meta name="theme-color" content="#091422">
-<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#263E70">
+<link rel="icon" href="/static/favicon.svg?v=20261226" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 /* Hallmark · shape: app screen · genre: dashboard · theme: custom
  * paper: oklch(19% 0.03 250) · accent: oklch(84% 0.11 220) · display: Inter · body: Inter
  * nav: sidebar · signature: market comparison · states: loading, active, disabled
- * axes: navy/system/cyan · posture: analytical · contrast: pass · v2.0.0 */
+ * axes: dawn/system/peach · posture: analytical · contrast: pass · v2.0.0 */
 html,body { overflow-x:clip }
 .quick-nav button:focus-visible { outline:2px solid var(--accent); outline-offset:-3px }
 </style>
 <link rel="stylesheet" href="/static/base.css?v=20261222">
 <link rel="stylesheet" href="/static/dashboard.css?v=20261223">
 <link rel="stylesheet" href="/static/market.css?v=20261222">
-<link rel="stylesheet" href="/static/workspace.css?v=20261223">
+<link rel="stylesheet" href="/static/workspace.css?v=20261226">
 <script defer src="/static/websocket-client.js?v=20261222"></script>
 <script defer src="/static/workspace.js?v=20261222"></script>
 <script defer src="/static/core.js?v=20261223"></script>
@@ -30,10 +30,10 @@ html,body { overflow-x:clip }
 <script defer src="/static/watchlist.js?v=20261222"></script>
 <script defer src="/static/overview.js?v=20261225"></script>
 <script defer src="/static/analysis.js?v=20261222"></script>
-<script defer src="/static/charts.js?v=20261223"></script>
+<script defer src="/static/charts.js?v=20261226"></script>
 <script defer src="/static/backtest.js?v=20261222"></script>
 <script defer src="/static/news.js?v=20261222"></script>
-<script defer src="/static/screener.js?v=20261222"></script>
+<script defer src="/static/screener.js?v=20261226"></script>
 <script defer src="/static/insights.js?v=20261225"></script>
 <script defer src="/static/fundamentals.js?v=20261222"></script>
 <script defer src="/static/chat.js?v=20261222"></script>
@@ -301,7 +301,7 @@ html,body { overflow-x:clip }
         <div class="page-header">
           <div><h2>全市場技術分析</h2><p class="sub">熱門權值股技術指標融合與 K 線型態；此頁為全市場工具。</p></div>
           <label for="analysis-mode">分析模式</label>
-          <select id="analysis-mode" style="padding:8px;background:var(--raised);color:white;border-radius:6px">
+          <select id="analysis-mode" style="padding:8px 28px 8px 8px;background-color:var(--raised);border-radius:6px">
             <option value="quick">快速技術分析</option>
             <option value="deep">深度 AI 分析（較慢）</option>
           </select>

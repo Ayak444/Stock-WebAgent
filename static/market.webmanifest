@@ -5,8 +5,8 @@
   "display": "standalone",
   "start_url": "/",
   "scope": "/",
-  "background_color": "#091422",
-  "theme_color": "#091422",
+  "background_color": "#263E70",
+  "theme_color": "#263E70",
   "icons": [
     {
       "src": "/static/market-192.png",

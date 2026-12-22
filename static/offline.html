@@ -3,18 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#263E70">
 <title>目前離線 · 股金往來</title>
 <meta name="description" content="股金往來暫時離線，恢復網路後可重新開啟市場總覽。">
 <style>
 /* Hallmark · shape: app screen · genre: dashboard · theme: custom
  * paper: oklch(19% 0.03 250) · accent: oklch(84% 0.11 220) · display: system-ui · body: system-ui
  * nav: recovery · signature: reconnect · states: offline
- * axes: navy/system/cyan · posture: analytical · contrast: pass · v2.0.0 */
+ * axes: dawn/system/peach · posture: analytical · contrast: pass · v2.0.0 */
 html,body { overflow-x:clip }
 a:focus-visible { outline:2px solid var(--paper); outline-offset:4px }
-:root { --navy:#091422; --paper:#f0f6ff; --ink:#a3b8cc; --accent:#74d9fa }
-body { display:grid; place-items:center; margin:0; min-height:100dvh; background:var(--navy); color:var(--paper); font-family:system-ui,sans-serif }
-main { padding:24px; max-width:28rem }
+:root {
+  --navy:#101d3b; --paper:#fffaff; --ink:#d0d6eb; --accent:#ffd5ae;
+  --dawn:linear-gradient(180deg, #263E70 0%, #596F9F 38%, #A29FC5 67%, #E4B3C1 86%, #FFD5AE 100%)
+}
+body { display:grid; place-items:center; margin:0; min-height:100dvh; background:var(--dawn); color:var(--paper); font-family:system-ui,sans-serif }
+main { margin:20px; padding:24px; max-width:28rem; background:var(--navy); color:var(--paper); border-radius:12px }
 strong { color:var(--accent) }
 p { color:var(--ink); line-height:1.8 }
 a { display:inline-block; padding:12px 20px; margin-top:12px; border-radius:8px; background:var(--accent); color:var(--navy); text-decoration:none }

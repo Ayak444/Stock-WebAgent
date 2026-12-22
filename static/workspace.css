@@ -45,10 +45,17 @@ button,a,summary{cursor:pointer}button:focus-visible,a:focus-visible,input:focus
 
 /* Hallmark · app screen · shared market workspace */
 :root {
-  --navy:#091422; --surface:#101f30; --raised:#192e42; --paper:#f0f6ff;
-  --ink:#a3b8cc; --rule:#293f55; --accent:#74d9fa; --accent-hover:#a3eaff;
-  --gold:#ffcc71; --red-400:#ff8684; --green-400:#59dbac;
-  --slate-400:#afc4da; --slate-500:var(--ink); --slate-600:#98b0c7;
+  --dawn:linear-gradient(180deg, #263E70 0%, #596F9F 38%, #A29FC5 67%, #E4B3C1 86%, #FFD5AE 100%);
+  --navy:#101d3b; --surface:#18294b; --raised:#2c4067; --selected:#3c4b76;
+  --paper:#fffaff; --ink:#d0d6eb; --rule:#43567b; --divider:#8294b9; --field-edge:#98abcc;
+  --accent:#ffd5ae; --accent-hover:#ffe6d1; --gold:var(--accent); --pink:#ffbdd1; --link:var(--lilac);
+  --red-400:#ff9b9d; --green-400:#79e8b7; --blue-400:var(--link); --orange-400:var(--accent); --purple-500:var(--lilac);
+  --slate-950:var(--navy); --slate-900:var(--surface); --slate-800:var(--raised);
+  --slate-700:var(--rule); --slate-600:#aebfda; --slate-500:var(--ink); --slate-400:#d7dcf3;
+  --slate-300:#e2e7fb; --slate-200:#f2efff; --glass-border:var(--rule);
+  --cloud:rgba(249,241,255,.82); --mist:rgba(240,231,255,.53); --haze:rgba(255,231,231,.18);
+  --twilight:rgba(20,35,70,.93); --horizon:rgba(250,241,255,.35); --panel-30:var(--twilight);
+  --peach-ink:#152447; --sky:#263e70; --lilac:#e2d8ff;
 }
 body,.app .content { background:var(--navy); color:var(--paper); font-variant-numeric:tabular-nums }
 .app .sidebar,.app .top-bar { background:var(--surface); border-color:var(--rule) }
@@ -132,7 +139,7 @@ body,.app .content { background:var(--navy); color:var(--paper); font-variant-nu
 :root {
   --heat-0:#047154; --heat-1:#115746; --heat-2:#1b423f; --heat-3:#34475c;
   --heat-4:#582f3b; --heat-5:#862e41; --heat-6:#b72b3b;
-  --series-0:var(--accent); --series-1:var(--gold); --series-2:#ceadff;
+  --series-0:#9dd6ff; --series-1:var(--gold); --series-2:#ceadff;
   --series-3:var(--green-400); --series-4:var(--red-400);
   --dock-space:calc(64px + env(safe-area-inset-bottom));
 }
@@ -213,7 +220,7 @@ body,.app .content { background:var(--navy); color:var(--paper); font-variant-nu
   .quick-nav button[aria-current] {color:var(--accent);border-color:var(--accent);background:var(--raised)}
   .app .main {padding-bottom:var(--dock-space)}
   .app .page {padding-bottom:80px}
-  .app .chat-fab,.chat-fab,.toast-container {bottom:calc(var(--dock-space) + 12px)}
+  .toast-container {bottom:calc(var(--dock-space) + 12px)}
   .app .chat-panel,.chat-panel {bottom:calc(var(--dock-space) + 8px);max-height:calc(100dvh - var(--dock-space) - 22px)}
   .toast-container {max-width:calc(100% - 32px);right:16px}
   .market-tool .tool-panel {padding:14px}
@@ -290,4 +297,98 @@ body,.app .content { background:var(--navy); color:var(--paper); font-variant-nu
   #page-war .home-section-heading:has(#btn-home-overview:disabled) + .home-overview-grid .card-body,
   #page-war .home-overview-grid .card-body:has(> .home-empty:only-child) {min-height:680px}
   #page-war #watch-home-quotes:not(:has(.quote-cell)) {min-height:104px}
+}
+
+/* Dawn stays fixed to the viewport while the content and menu scroll. */
+html {background-color:var(--sky)}
+body,.landing {background:var(--dawn);height:100dvh}
+.app {height:100dvh}
+.app .content,.app .sidebar,.app .top-bar {background:transparent}
+.app .sidebar,.app .top-bar,.sidebar-header,.sidebar-footer {border-color:var(--horizon)}
+.app .top-bar :is(.clock,.status-item,.market-badge.closed,.btn-ghost),.sidebar-header .ver {color:var(--paper)}
+.app .market-badge {background:var(--navy);border-color:var(--divider)}
+.app .sidebar-nav {
+  background:linear-gradient(180deg,var(--mist),var(--haze) 80%,transparent);
+  scrollbar-color:var(--sky) transparent;
+}
+.sidebar-nav::-webkit-scrollbar-track {background:transparent}
+.app .sidebar :is(.nav-btn,.nav-section) {color:var(--peach-ink)}
+.app .sidebar .nav-section {font-weight:700}
+.app .sidebar .nav-btn {font-weight:600}
+.app .sidebar .nav-btn:hover {background:var(--cloud);color:var(--navy)}
+.app .sidebar .nav-btn.active {background:var(--navy);color:var(--accent);box-shadow:inset 3px 0 var(--pink)}
+.app .sidebar .nav-btn:focus-visible {outline-color:var(--navy)}
+.app .sidebar-footer {border-color:var(--rule)}
+.app .sidebar-footer .nav-btn {color:var(--navy)}
+
+/* Clear reading surfaces keep controls and labels legible throughout a scroll. */
+.app .page-header,#page-war .home-intro {border-color:var(--horizon)}
+.app .page-header .sub,#page-war .home-intro :is(.sub,.home-search-label,.home-search-hint,kbd) {color:var(--paper)}
+#page-war .home-section-title {
+  padding:6px 12px 6px 8px;
+  color:var(--peach-ink);
+  background:var(--cloud);
+  border-radius:8px;
+  overflow-wrap:anywhere;
+}
+#page-war .home-section-index {flex:none;background:var(--navy);border:0;color:var(--accent)}
+#page-war #rankings-content > .read-meta,#watch-home-notice:not(:empty) {
+  background:var(--cloud);color:var(--peach-ink);border-radius:6px;padding:8px 12px
+}
+.market-board .macro-plot,.app .workspace-tools button[aria-current=page] {color:var(--accent)}
+.market-board .quote-tile[aria-pressed=true] {box-shadow:inset 0 3px var(--pink)}
+.market-board .macro-tools button[aria-pressed=true]:hover {color:var(--navy);background:var(--accent-hover)}
+.app :is(.workspace,.notification-steps,.notification-editor,.kline-toolbar,.valuation-toolbar,.valuation-details),
+#page-sentiment > h3,#sentiment-news-grid:not(:empty),#screener-result:not(:empty),
+#stress-result:not(:empty),#backtest-result:not(:empty),#kline-signals:not(:empty),#kline-fundamentals:not(:empty) {
+  background:var(--twilight);color:var(--paper);padding:16px;border-radius:10px;border-color:var(--rule)
+}
+.app .workspace-tools button:hover {color:var(--pink);border-color:var(--pink)}
+#heat-board:not(.expanded),#watch-rows:not(:empty),#compare-table:not(:empty),.watch-foot {
+  background:var(--twilight);color:var(--paper);padding:16px;border-radius:10px
+}
+.watch-foot {margin-top:12px}
+#watch-status {color:var(--paper);background:var(--twilight);padding:8px 12px;border-radius:8px}
+.watch-entry:first-child,.metric-row:first-child {padding-top:0}
+.watch-entry:last-child,.metric-row:last-child {padding-bottom:0;border-bottom:0}
+.app .btn-outline,.market-tool .btn-outline {border-color:var(--field-edge)}
+.app .btn-outline:hover {border-color:var(--accent);color:var(--accent)}
+.modal-backdrop .btn-analyze,.chat-send {min-height:44px;background:var(--accent);color:var(--navy);border-color:var(--accent)}
+.modal-backdrop .btn-analyze:hover,.chat-send:hover {background:var(--accent-hover);color:var(--navy)}
+.modal-backdrop .card,.chat-panel {border-color:var(--divider);color:var(--paper)}
+.chat-panel .chat-header .title,.modal-backdrop .card-header {color:var(--accent)}
+.chat-panel .chat-msg.user {background:var(--lilac);color:var(--navy)}
+.chat-panel .chat-send {white-space:nowrap;min-height:44px}
+.chat-panel .chat-input {min-width:0}
+.chat-panel .chat-input:focus {border-color:var(--accent)}
+.chat-panel .chat-input::placeholder,.modal-backdrop .input::placeholder {color:var(--ink)}
+.chat-fab {background:var(--navy);color:var(--accent);border-color:var(--pink)}
+.toast-container .toast {background:var(--surface);border-color:currentColor}
+.landing .landing-nav {background:var(--sky);color:var(--paper)}
+.landing .hero-content,.landing .feature-title,.landing .landing-end h2 {
+  background:var(--twilight);color:var(--paper);padding:clamp(16px,4vw,40px);border-radius:12px
+}
+.landing .landing-end {border-color:var(--horizon)}
+@media(max-width:768px) {
+  .app .sidebar {background:var(--dawn);height:100dvh}
+  .quick-nav {padding-right:56px;background:var(--accent);border-color:var(--peach-ink)}
+  .chat-fab {right:6px;bottom:calc(10px + env(safe-area-inset-bottom));width:44px;height:44px}
+  .chat-fab:focus-visible {outline-color:var(--navy);outline-offset:2px}
+  .quick-nav button {color:var(--peach-ink);font-weight:600}
+  .quick-nav button[aria-current] {color:var(--accent);background:var(--navy);border-color:var(--pink)}
+  .quick-nav button:focus-visible {outline-color:var(--navy);outline-offset:-4px}
+  .quick-nav button[aria-current]:focus-visible {outline-color:var(--accent)}
+  .mobile-toggle {color:var(--accent);background:var(--navy);border-color:var(--divider)}
+  #heat-board:not(.expanded),#watch-rows:not(:empty),#compare-table:not(:empty),.watch-foot {padding:12px}
+  #page-war .home-section-title {font-size:17px;gap:8px}
+  #page-war .home-search-hint {background:var(--twilight);border-radius:6px;padding:4px 8px}
+  .app .market-tool .tool-row {gap:6px}
+}
+@media(max-width:360px) {
+  .app .top-bar-left {flex:1 1 124px;overflow-wrap:anywhere}
+}
+@media(max-height:630px) {
+  .app .page-header,#page-war .home-intro {background:var(--twilight);border-radius:8px;padding:12px}
+  .app .sidebar-nav {background:var(--mist)}
+  .app .sidebar-footer {background:var(--haze)}
 }
