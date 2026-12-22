@@ -5,16 +5,23 @@ import logging
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
+from insight_cache import OverviewCache
 from market_insights import market_insights
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+overview_cache = OverviewCache(lambda: market_insights.overview())
 
 
 @router.get("/api/market-insights")
 async def get_market_insights():
     """Return industry leaders and the five most-mentioned recent stocks."""
-    return await asyncio.to_thread(market_insights.overview)
+    result = await overview_cache.get()
+    if result is None:
+        return JSONResponse(status_code=503, content={
+            "status": "unavailable", "message": "市場洞察暫時無法取得，請稍後重試。",
+        })
+    return result
 
 
 @router.get("/api/market-calendar")

@@ -166,6 +166,14 @@ function industryMeter(value, rows) {
   return `<span class="industry-meter" aria-hidden="true"><span class="${value < 0 ? 'loss' : 'gain'}" style="width:${width}%"></span></span>`;
 }
 
+function overviewCacheNotice(cache) {
+  if (!cache?.degradation) return '';
+  const failed = cache.degradation;
+  const missing = [...(failed.excluded_markets || []), ...(failed.unavailable_sources || [])];
+  const detail = missing.length ? `（${missing.join('、')}）` : '';
+  return `更新未完成${detail}，顯示 ${Math.ceil(cache.age_seconds)} 秒前的資料。`;
+}
+
 async function fetchHomeOverview() {
   if (homeOverviewLoading) return;
   homeOverviewLoading = true;
@@ -176,13 +184,14 @@ async function fetchHomeOverview() {
   try {
     const result = await apiCall('/api/market-insights');
     if (!['success', 'partial'].includes(result.status)) { industryBox.textContent = result.message || '產業行情暫時無法取得。'; trendingBox.textContent = '新聞關注資料暫時無法取得。'; return; }
+    const notice = overviewCacheNotice(result.cache);
     const data = result.data || {}, industries = data.industries || {}, trending = data.trending || {};
     const industryRows = (Array.isArray(industries.items) ? industries.items : []).filter(item => homeFinite(item.average_change) !== null).slice().sort((a, b) => Number(b.average_change) - Number(a.average_change)).slice(0, 5);
     industryBox.innerHTML = industryRows.length ? `<ol class="home-rank-list">${industryRows.map((item, index) => { const value = Number(item.average_change); return `<li class="home-rank-row"><span class="home-rank-number">${index + 1}</span><div><div class="home-rank-title">${escapeRoutingText(item.industry)}</div><div class="home-rank-note">上漲 ${escapeRoutingText(item.advancers ?? '未提供')} / 樣本 ${escapeRoutingText(item.company_count ?? '未提供')}</div>${industryMeter(value, industryRows)}</div><span class="home-rank-value" style="color:${value > 0 ? 'var(--red-400)' : value < 0 ? 'var(--green-400)' : 'var(--ink)'}">${value > 0 ? '+' : ''}${value.toFixed(2)}%</span></li>`; }).join('')}</ol>` : '<p class="home-empty">目前沒有可用的產業行情。</p>';
     const coverage = industries.coverage || {};
     const excluded = (coverage.excluded_markets || []).length ? `部分市場未納入：${coverage.excluded_markets.join('、')}。` : '';
     appendHomeProvenance(industryBox,
-      `交易日 ${homeDateLabel(industries.as_of)} · ${industries.market || '市場範圍未提供'}。${excluded}`,
+      `交易日 ${homeDateLabel(industries.as_of)} · ${industries.market || '市場範圍未提供'}。${excluded}${notice}`,
       `${industries.ranking_method || '計算方法未提供'}。來源：${industries.source || '未提供'}。來源日期：${Object.entries(coverage.market_dates || {}).map(([market, date]) => `${market} ${homeDateLabel(date)}`).join('、') || '未提供'}。${excluded}`);
     const stockRows = (Array.isArray(trending.items) ? trending.items : []).slice(0, 5);
     trendingBox.innerHTML = stockRows.length ? `<ol class="home-rank-list">${stockRows.map((item, index) => `<li class="home-rank-row"><span class="home-rank-number">${index + 1}</span><div><div class="home-rank-title"><button type="button" class="home-stock-entry" data-home-ticker="${escapeRoutingText(item.ticker)}">${escapeRoutingText(item.ticker)} ${escapeRoutingText(item.name)}</button></div><div class="home-rank-note">${escapeRoutingText(item.latest_headline || '未提供相關標題')}</div></div><span class="home-rank-value">${escapeRoutingText(item.mention_count ?? '—')} 則</span></li>`).join('')}</ol>` : '<p class="home-empty">最近新聞沒有可辨識的個股提及。</p>';
@@ -191,7 +200,7 @@ async function fetchHomeOverview() {
       quickSearch();
     }));
     appendHomeProvenance(trendingBox,
-      `最近 72 小時新聞提及；${(trending.unavailable_sources || []).length ? '部分來源暫缺。' : '僅涵蓋 RSS 來源。'}新聞日期依原始報導，未提供單一更新時間。`,
+      `${notice}最近 72 小時新聞提及；${(trending.unavailable_sources || []).length ? '部分來源暫缺。' : '僅涵蓋 RSS 來源。'}新聞日期依原始報導，未提供單一更新時間。`,
       `代表新聞關注而非成交量。來源：${(trending.sources || []).join('、') || '未提供'}。每篇同一股票至多計一次，依近期提及與跨來源數排序。${(trending.unavailable_sources || []).length ? `暫缺來源：${trending.unavailable_sources.join('、')}。` : ''}`);
   } catch (_) { industryBox.textContent = '產業行情暫時無法取得，請稍後更新。'; trendingBox.textContent = '新聞關注資料暫時無法取得，請稍後更新。'; }
   finally { homeOverviewLoading = false; button.disabled = false; }

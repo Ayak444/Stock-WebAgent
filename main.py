@@ -240,8 +240,16 @@ async def lifespan(app: FastAPI):
         logger.info("✓ 異步任務隊列已啟動")
 
         await _schedule_jobs()
+        if os.getenv("RENDER") == "true" or os.getenv("RENDER_GIT_COMMIT"):
+            task = asyncio.create_task(insights_api.overview_cache.maintain())
+            cleanup.push_async_callback(_stop_overview_warmup, task)
         yield
     logger.info("✓ 應用清理完成")
+
+
+async def _stop_overview_warmup(task):
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 async def _schedule_jobs():

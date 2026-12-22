@@ -68,7 +68,7 @@ async function fetchMarketInsights(force = false) {
   methodology.innerHTML = `<strong style="color:var(--blue-400)">計算說明：</strong> 產業排行範圍為 ${escapeRoutingText(industries.market || '資料暫缺')}，以成分股單日漲跌幅等權平均；熱門股取自 ${insightNumber(trending.article_count)} 則近期財經 RSS，代表新聞討論熱度，不代表成交量、搜尋量或買進建議。`;
   const coverage = industries.coverage || {};
   const coverageNote = document.createElement('div');
-  coverageNote.textContent = `採用交易日 ${coverage.as_of || '暫缺'}；來源日期 ${Object.entries(coverage.market_dates || {}).map(([market,date]) => `${market} ${date}`).join('、')}。${(coverage.excluded_markets || []).length ? `未納入：${coverage.excluded_markets.join('、')}（日期不同或來源暫缺）。` : ''} 可用新聞來源：${(trending.sources || []).join('、') || '暫缺'}；${(trending.unavailable_sources || []).length ? '部分來源暫缺，熱度只涵蓋可用來源。' : '僅涵蓋上述 RSS 來源。'}`;
+  coverageNote.textContent = `${res.cache?.degradation ? overviewCacheNotice(res.cache) : ''}採用交易日 ${coverage.as_of || '暫缺'}；來源日期 ${Object.entries(coverage.market_dates || {}).map(([market,date]) => `${market} ${date}`).join('、')}。${(coverage.excluded_markets || []).length ? `未納入：${coverage.excluded_markets.join('、')}（日期不同或來源暫缺）。` : ''} 可用新聞來源：${(trending.sources || []).join('、') || '暫缺'}；${(trending.unavailable_sources || []).length ? '部分來源暫缺，熱度只涵蓋可用來源。' : '僅涵蓋上述 RSS 來源。'}`;
   methodology.appendChild(coverageNote);
   marketInsightsLoaded = res.status === 'success' || res.status === 'partial';
   button.disabled = false;
