@@ -69,7 +69,8 @@ class OverviewCache:
                 self._generated_at = stamp
                 self._trigger = trigger
                 self._session = day
-                self._notify_readers()
+                if self._current():
+                    self._notify_readers()
         except Exception:
             logger.warning("Market snapshot unavailable (%s)", trigger)
 
@@ -196,23 +197,31 @@ class OverviewCache:
 
     async def get(self):
         # A session can roll over while a slow news fetch finishes.
+        deadline = asyncio.get_running_loop().time() + SNAPSHOT_DEADLINE_SECONDS + 2
         for _ in range(2):
-            result = await self._get_once()
+            result = await self._get_once(deadline)
             if result is not None or self._quotes is None:
                 return result
         return None
 
-    async def _get_once(self):
+    async def _get_once(self, deadline):
         self.refresh_if_due()
         with self._lock:
-            flight = self._ready if self._flight is not None else None
+            flight, ready = self._flight, self._ready
         result = self.cached_only()
-        if result is None and flight is not None:
-            # One disconnected client must not cancel the shared fetch.
+        if result is not None or flight is None:
+            return result
+        # A bootstrap can be superseded between notification and delivery.
+        # In that case wait for the actual live refresh within the same budget.
+        for signal in (ready, flight):
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
             try:
-                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(flight)),
-                                       timeout=SNAPSHOT_DEADLINE_SECONDS + 2)
+                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(signal)), timeout=remaining)
             except asyncio.TimeoutError:
-                pass
+                break
             result = self.cached_only()
-        return result
+            if result is not None:
+                return result
+        return self.cached_only()

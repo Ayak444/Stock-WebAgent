@@ -63,6 +63,7 @@ class DailyQuotes:
     """Only complete reports advance the last successful fetch timestamp."""
     FRESH = 60
     RETRY = 15
+    MAX_BASELINE_DAYS = 14
 
     def __init__(self, loader, *, seed=None, now=None, clock=time.monotonic):
         self._loader = loader
@@ -92,22 +93,27 @@ class DailyQuotes:
             stamp = datetime.fromisoformat(seed["fetched_at"])
             day = seed["as_of"]
             markets = seed["markets"]
-            earliest = datetime.fromisoformat(day + "T13:30:00+08:00")
-            if (not self._allowed(day) or stamp > self._now() or stamp < earliest
+            now = self._now()
+            age = (now.astimezone(TAIPEI).date() - date.fromisoformat(day)).days
+            if (stamp > now or not 0 <= age <= self.MAX_BASELINE_DAYS
+                    or not self._allowed(day, at=stamp)
                     or any(not valid_rows(m, markets[m]) or markets[m][0]["Date"] != day
-                           or seed["counts"][m] != len(markets[m])
+                           or type(seed["counts"][m]) is not int or seed["counts"][m] != len(markets[m])
                            or seed["sources"][m] != markets[m][0]["source"] for m in SOURCES)):
                 return
-            self._markets = {m: markets[m] for m in SOURCES}
-            self._day, self._stamp, self._origin = day, stamp, "seed"
-            self._remember_complete()
+            # The prior session can still bound report size on a cold start.
+            # Never install its rows or fetch time beyond the publication cutoff.
+            self._remember_complete(day, markets)
+            if self._allowed(day):
+                self._markets = {m: markets[m] for m in SOURCES}
+                self._day, self._stamp, self._origin = day, stamp, "seed"
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return
 
-    def _allowed(self, day):
+    def _allowed(self, day, *, at=None):
         if not day:
             return False
-        now = self._now().astimezone(TAIPEI)
+        now = (at or self._now()).astimezone(TAIPEI)
         session = date.fromisoformat(day)
         today = now.date()
         if (session > today or (today - session).days > 14
@@ -126,14 +132,18 @@ class DailyQuotes:
             self._revision += 1
             self._failed = list(SOURCES)
 
-    def _remember_complete(self):
+    def _remember_complete(self, day, markets):
         # Keep only counts when quotes expire. A partial retry must never
         # lower the minimum expected size of either exchange's next report.
-        self._last_complete_day = self._day
-        self._last_complete_counts = {m: len(rows) for m, rows in self._markets.items()}
+        self._last_complete_day = day
+        self._last_complete_counts = {m: len(markets[m]) for m in SOURCES}
 
     def _sufficient(self, market, rows):
         day = rows[0]["Date"]
+        if self._last_complete_day:
+            age = (date.fromisoformat(day) - date.fromisoformat(self._last_complete_day)).days
+            if age > self.MAX_BASELINE_DAYS:
+                return True
         baseline = self._last_complete_counts.get(market, 0)
         percent = 100 if day == self._last_complete_day else 95
         return len(rows) * 100 >= baseline * percent
@@ -151,7 +161,7 @@ class DailyQuotes:
         self._failed = [m for m in SOURCES if m not in valid]
         if not self._failed:
             self._markets = valid
-            self._remember_complete()
+            self._remember_complete(day, valid)
             self._stamp = self._now()
             self._origin = "live"
         elif self._stamp is None:
