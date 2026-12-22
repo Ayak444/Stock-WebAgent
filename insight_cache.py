@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 
+from insight_bootstrap import MAX_AGES, valid_snapshot
 from market_insights import SNAPSHOT_DEADLINE_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -19,7 +20,10 @@ class OverviewCache:
     RETRY = 15
     MAX_AGE = 180
 
-    def __init__(self, loader, clock=time.monotonic):
+    def __init__(self, loader, clock=time.monotonic, *, bootstrap=None):
+        self._bootstrap = bootstrap or {}
+        self._ready = None
+        self._max_age = self.MAX_AGE
         self._loader = loader
         self._clock = clock
         self._lock = threading.Lock()
@@ -31,15 +35,53 @@ class OverviewCache:
 
     async def maintain(self):
         self.refresh_if_due("startup")
+        for trigger, load in self._bootstrap.items():
+            try:
+                threading.Thread(target=self._import_snapshot, args=(trigger, load),
+                                 name=f"overview-{trigger}", daemon=True).start()
+            except RuntimeError:
+                logger.warning("Market bootstrap worker unavailable")
         while True:
             await asyncio.sleep(self.RETRY)
             self.refresh_if_due("periodic")
+
+    def _import_snapshot(self, trigger, load):
+        try:
+            payload = load()
+            now = datetime.now(timezone.utc)
+            if not valid_snapshot(payload, trigger, now):
+                return
+            stamp = payload["cache"]["generated_at"]
+            age = (now - datetime.fromisoformat(stamp)).total_seconds()
+            day = payload["data"]["industries"]["as_of"]
+            with self._lock:
+                # A completed local read wins. If the imports race, prefer the
+                # latest session and then the newest aggregate within it.
+                if self._result is not None and (
+                        self._trigger not in MAX_AGES or day < self._session
+                        or (day == self._session and age >= self._clock() - self._saved)):
+                    return
+                self._result = {"status": "success", "data": payload["data"], "unavailable": []}
+                self._saved = self._clock() - age
+                self._max_age = MAX_AGES[trigger]
+                self._generated_at = stamp
+                self._trigger = trigger
+                self._session = day
+                self._notify_readers()
+        except Exception:
+            logger.warning("Market snapshot unavailable (%s)", trigger)
+
+    def _notify_readers(self):
+        # Wake HTTP callers without ending the independent live refresh.
+        if self._ready is not None and not self._ready.done():
+            self._ready.set_result(None)
 
     def refresh_if_due(self, trigger="request"):
         with self._lock:
             if self._flight or self._clock() < self._next:
                 return self._flight
             flight = self._flight = Future()
+            self._ready = Future()
             # The aggregate itself waits on the source pool, so never run it there.
             try:
                 threading.Thread(target=self._refresh, args=(flight, trigger),
@@ -66,6 +108,7 @@ class OverviewCache:
         finally:
             with self._lock:
                 self._flight = None
+                self._notify_readers()
             flight.set_result(None)
 
     def _publish(self, result, trigger):
@@ -85,7 +128,7 @@ class OverviewCache:
         # Never roll back a known session. A newer partial report supersedes the
         # previous day's complete one. Failed attempts never reset the age.
         if older or (not complete and day <= self._session and self._result
-                     and self._result["status"] == "success" and now - self._saved < self.MAX_AGE):
+                     and self._result["status"] == "success" and now - self._saved < self._max_age):
             self._degradation = {
                 "reason": "older_session" if older else "partial",
                 "as_of": day, "excluded_markets": coverage["excluded_markets"],
@@ -95,15 +138,16 @@ class OverviewCache:
             return
         self._result = {**result, "status": "success" if complete else "partial"}
         self._saved = now
+        self._max_age = self.MAX_AGE
         self._session = max(self._session, day)
         self._degradation = None
         self._generated_at = datetime.now(timezone.utc).isoformat()
         self._trigger = trigger
 
-    def _read(self):
+    def cached_only(self):
         with self._lock:
             age = self._clock() - self._saved
-            if self._result is None or age >= self.MAX_AGE:
+            if self._result is None or age >= self._max_age:
                 return None
             state = "stale" if self._degradation else "refreshing" if self._flight else "fresh"
             snapshot = {
@@ -118,8 +162,10 @@ class OverviewCache:
         return deepcopy(snapshot)
 
     async def get(self):
-        flight = self.refresh_if_due()
-        result = self._read()
+        self.refresh_if_due()
+        with self._lock:
+            flight = self._ready if self._flight is not None else None
+        result = self.cached_only()
         if result is None and flight is not None:
             # One disconnected client must not cancel the shared fetch.
             try:
@@ -127,5 +173,5 @@ class OverviewCache:
                                        timeout=SNAPSHOT_DEADLINE_SECONDS + 2)
             except asyncio.TimeoutError:
                 pass
-            result = self._read()
+            result = self.cached_only()
         return result

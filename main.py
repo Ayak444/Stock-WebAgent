@@ -243,6 +243,7 @@ async def lifespan(app: FastAPI):
         if os.getenv("RENDER") == "true" or os.getenv("RENDER_GIT_COMMIT"):
             task = asyncio.create_task(insights_api.overview_cache.maintain())
             cleanup.push_async_callback(_stop_overview_warmup, task)
+            await asyncio.sleep(0)  # Schedule both warm paths before accepting requests.
         yield
     logger.info("✓ 應用清理完成")
 

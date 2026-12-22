@@ -2,20 +2,25 @@
 import asyncio
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import JSONResponse
 
+from insight_bootstrap import load_build, load_handoff
 from insight_cache import OverviewCache
 from market_insights import market_insights
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-overview_cache = OverviewCache(lambda: market_insights.overview())
+overview_cache = OverviewCache(
+    lambda: market_insights.overview(), bootstrap={"build": load_build, "handoff": load_handoff},
+)
 
 
 @router.get("/api/market-insights")
-async def get_market_insights():
+async def get_market_insights(cached_only: bool = False):
     """Return industry leaders and the five most-mentioned recent stocks."""
+    if cached_only:
+        return overview_cache.cached_only() or Response(status_code=204)
     result = await overview_cache.get()
     if result is None:
         return JSONResponse(status_code=503, content={

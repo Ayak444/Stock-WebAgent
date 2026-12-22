@@ -52,3 +52,9 @@
 | 工作是否正常結束 | 追蹤事件迴圈延遲、停止耗時、重啟後的工作數和排程數，以及取消後剩餘的請求數 |
 
 比較時固定資料量、網路條件與併發量，區分本機離線測試和線上實測。觀測資料只需彙總數字，避免記錄個人部位與通知內容。
+
+## Render 市場洞察啟動
+
+部署時確認 Build Command 已同步 `render.yaml` 的 `pip install -r requirements.txt && python -m scripts.build_insight_snapshot`。建置程式只在上市和上櫃同日且新聞來源完整時寫入 `build/market-insights.json`，檔案不進版控。上游暫時中斷時仍可部署。
+
+正式服務啟動後會立即更新資料，同時檢查建置快照與原站的 `/api/market-insights?cached_only=true`。後者未命中回傳 204，不會觸發下載。只允許指定的 Render 公開站台透過 HTTPS 移交完整資料。建置快照自產生起最多使用 600 秒，移交快照最多 180 秒。可查詢回應的 `cache.trigger`（`build` 或 `handoff`）、`generated_at` 和 `age_seconds`。沒有可用快照時，首次讀取會等待進行中的更新。
