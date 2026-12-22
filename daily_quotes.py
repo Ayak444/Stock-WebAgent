@@ -73,6 +73,8 @@ class DailyQuotes:
         self._flight = None
         self._next = 0
         self._day = ""
+        self._last_complete_day = ""
+        self._last_complete_counts = {}
         self._markets = {}
         self._stamp = None
         self._failed = []
@@ -98,6 +100,7 @@ class DailyQuotes:
                 return
             self._markets = {m: markets[m] for m in SOURCES}
             self._day, self._stamp, self._origin = day, stamp, "seed"
+            self._remember_complete()
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return
 
@@ -123,19 +126,32 @@ class DailyQuotes:
             self._revision += 1
             self._failed = list(SOURCES)
 
+    def _remember_complete(self):
+        # Keep only counts when quotes expire. A partial retry must never
+        # lower the minimum expected size of either exchange's next report.
+        self._last_complete_day = self._day
+        self._last_complete_counts = {m: len(rows) for m, rows in self._markets.items()}
+
+    def _sufficient(self, market, rows):
+        day = rows[0]["Date"]
+        baseline = self._last_complete_counts.get(market, 0)
+        percent = 100 if day == self._last_complete_day else 95
+        return len(rows) * 100 >= baseline * percent
+
     def _publish(self, candidates):
         self._expire()
         previous = self._markets
-        day = max([self._day] + [rows[0]["Date"] for rows in candidates.values()
-                                 if self._allowed(rows[0]["Date"])])
+        candidates = {m: rows for m, rows in candidates.items()
+                      if self._allowed(rows[0]["Date"]) and self._sufficient(m, rows)}
+        day = max([self._day] + [rows[0]["Date"] for rows in candidates.values()])
         if day > self._day:
             self._day, self._markets, self._stamp = day, {}, None
-        valid = {m: rows for m, rows in candidates.items() if rows[0]["Date"] == day and self._allowed(day)
-                 and len(rows) >= len(self._markets.get(m, ()))
-                 and len(rows) >= len(previous.get(m, ())) * 0.95}
+        valid = {m: rows for m, rows in candidates.items() if rows[0]["Date"] == day
+                 and len(rows) >= len(self._markets.get(m, ()))}
         self._failed = [m for m in SOURCES if m not in valid]
         if not self._failed:
             self._markets = valid
+            self._remember_complete()
             self._stamp = self._now()
             self._origin = "live"
         elif self._stamp is None:
