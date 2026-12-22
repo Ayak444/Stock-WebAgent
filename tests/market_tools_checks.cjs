@@ -103,16 +103,27 @@ async function offlineChecks() {
   const events = {};
   const origin = 'https://example.org';
   const requests = [];
+  const opened = [], removed = [];
   const cache = {add: req => requests.push(req), match: file => file};
   const worker = {
     URL, self: {location: {origin}, addEventListener: (name, fn) => { events[name] = fn; }},
-    caches: {open: async () => cache}, fetch: async () => { throw Error('offline'); },
+    caches: {
+      open: async name => { opened.push(name); return cache; },
+      keys: async () => ["market-offline-v1", ...opened, "other-app-cache"],
+      delete: async name => removed.push(name)
+    }, fetch: async () => { throw Error('offline'); },
     Request: class { constructor(url, options) { this.url = url; this.options = options; } }
   };
   vm.runInNewContext(fs.readFileSync('static/sw.js', 'utf8'), worker);
   let install;
   events.install({waitUntil: p => { install = p; }});
   await install;
+  assert.match(opened[0], /^market-offline-v(?:[2-9]|[1-9]\d+)$/);
+  worker.self.clients = {claim() {}};
+  let migration;
+  events.activate({waitUntil: p => { migration = p; }});
+  await migration;
+  assert.deepEqual(removed, ["market-offline-v1"]);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, '/static/offline.html');
   assert.equal(requests[0].options.credentials, 'omit');
