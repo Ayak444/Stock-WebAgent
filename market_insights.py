@@ -7,6 +7,7 @@ to be tested without relying on live market data.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import statistics
@@ -15,6 +16,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from datetime import date, datetime, timezone, timedelta
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
 import requests
@@ -27,6 +29,7 @@ TWSE_MI_INDEX_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?type=A
 TWSE_DAILY_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
 TWSE_COMPANY_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
 TPEX_COMPANY_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
+TPEX_OTC_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/otc?type=EW&date={}&response=json"
 TPEX_DAILY_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes"
 TWSE_DIVIDEND_URL = "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
 TWSE_HOLIDAY_URL = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"
@@ -235,6 +238,38 @@ def parse_twse_mi_index(payload):
         rows.append({"Date": day, "Code": code, "Name": name, "ClosingPrice": close,
                      "Change": -change if sign == "-" else change})
     return _quote_rows(rows, "臺灣證券交易所 MI_INDEX")
+
+
+def parse_tpex_otc(payload, day):
+    """TPEx's dated ex-warrant report has both Gregorian and ROC session dates."""
+    if (not isinstance(payload, dict) or payload.get("stat") != "ok"
+            or _quote_date(payload.get("date")) != day or not isinstance(payload.get("tables"), list)):
+        raise ValueError("invalid TPEx report")
+    tables = [table for table in payload["tables"] if isinstance(table, dict)
+              and table.get("title") == "上櫃股票每日收盤行情(不含定價)"]
+    if len(tables) != 1 or _quote_date(tables[0].get("date")) != day:
+        raise ValueError("wrong TPEx session")
+    table = tables[0]
+    rows = table.get("data")
+    if (not isinstance(rows, list) or not isinstance(table.get("fields"), list)
+            or str(table.get("totalCount", len(rows))) != str(len(rows))):
+        raise ValueError("incomplete TPEx table")
+    fields = [str(field).strip() for field in table["fields"]]
+    required = ("代號", "名稱", "收盤", "漲跌")
+    if any(fields.count(field) != 1 for field in required):
+        raise ValueError("ambiguous TPEx columns")
+    indexes = [fields.index(field) for field in required]
+    quotes = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) <= max(indexes):
+            continue
+        code, name, close, change = (str(row[i]).strip() for i in indexes)
+        if not re.fullmatch(r"[0-9]{4,6}[A-Z]?", code) or not name:
+            continue
+        if not re.fullmatch(r"(?:[+-][0-9,]+(?:[.][0-9]+)?|0(?:[.]0+)?)", change):
+            change = None
+        quotes.append({"Date": day, "Code": code, "Name": name, "Close": close, "Change": change})
+    return _quote_rows(quotes, "證券櫃檯買賣中心 每日收盤行情（不含定價，備援）")
 
 
 def _market_source(rows):
@@ -624,7 +659,19 @@ def _consume_future_exception(future: Future) -> None:
 class MarketInsightsService:
     """Small TTL-cached facade around the three insight calculations."""
 
-    def __init__(self) -> None:
+    def __init__(self, names_seed=None) -> None:
+        self._names = None
+        self._names_refreshing = False
+        self._names_due = 0.0
+        if names_seed:
+            markets = names_seed["markets"]
+            names = {code: name for entries in markets.values() for code, name in entries.items()}
+            self._names = {
+                "status": "success", "data": names,
+                "coverage": {"included_markets": list(markets), "excluded_markets": [],
+                             "counts": {m: len(items) for m, items in markets.items()}},
+                "source": "official_snapshot", "captured_on": names_seed["captured_on"],
+            }
         self._cache: Dict[str, tuple[float, Any]] = {}
         self._lock = threading.Lock()
         self._flights: Dict[str, _CacheFlight] = {}
@@ -692,6 +739,12 @@ class MarketInsightsService:
                 profiles.setdefault(code, {**row, "公司代號": code, "公司簡稱": name})
         if not profiles:
             raise ValueError("empty company profile list")
+        # Reject truncated responses before they enter the shared six-hour cache.
+        if self._names is not None:
+            market = "上櫃" if url == TPEX_COMPANY_URL else "上市"
+            expected = self._names["coverage"]["counts"].get(market, 0)
+            if len(profiles) < expected * 0.9:
+                raise ValueError("truncated company profile list")
         return list(profiles.values())
 
     def _listed_companies(self) -> List[Dict[str, Any]]:
@@ -704,6 +757,42 @@ class MarketInsightsService:
         return rows
 
     def stock_names(self):
+        # The deployed singleton ships only public codes and names, never profiles.
+        # The first response does not depend on either remote service.
+        if self._names is None:
+            return self._load_stock_names()
+        with self._lock:
+            current = self._names
+            if not self._names_refreshing and time.monotonic() >= self._names_due:
+                self._names_refreshing = True
+                try:
+                    threading.Thread(target=self._refresh_names, daemon=True, name="stock-names").start()
+                except RuntimeError:  # Resource exhaustion must not disable the snapshot.
+                    self._names_refreshing = False
+                    self._names_due = time.monotonic() + 60
+            return current
+
+    def _refresh_names(self):
+        delay = 60
+        try:
+            result = self._load_stock_names()
+            if result["coverage"]["excluded_markets"]:
+                return
+            # Reject truncated but otherwise successful lists.
+            counts = result["coverage"]["counts"]
+            if any(counts.get(m, 0) < n * 0.9 for m, n in self._names["coverage"]["counts"].items()):
+                return
+            result["source"] = "official_profiles"
+            result["captured_on"] = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+            with self._lock:
+                self._names = result
+            delay = 6 * 3600
+        finally:
+            with self._lock:
+                self._names_due = time.monotonic() + delay
+                self._names_refreshing = False
+
+    def _load_stock_names(self):
         profiles = self._parallel_resources(
             {"上市": self._listed_companies, "上櫃": self._tpex_companies}, SNAPSHOT_DEADLINE_SECONDS
         )
@@ -736,9 +825,38 @@ class MarketInsightsService:
 
     def _tpex_daily(self) -> List[Dict[str, Any]]:
         source = "證券櫃檯買賣中心 OpenAPI"
-        rows = self._cached("tpex_daily", 10 * 60, lambda: _quote_rows(self._json(TPEX_DAILY_URL), source))
+
+        def load():
+            try:
+                return _quote_rows(self._json(TPEX_DAILY_URL, timeout=3), source)
+            except (requests.RequestException, ValueError):
+                return []
+
+        def lifetime(rows):
+            today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+            return 600 if rows and _display_date(rows[0].get("Date")) == today else 60
+
+        rows = self._cached("tpex_daily", lifetime, load)
+        if not rows:
+            raise ValueError("TPEx daily quotes unavailable")
         # Older cache entries contain the original TPEx English fields.
         return rows if rows and rows[0].get("source") == source else _quote_rows(rows, source)
+
+    def _tpex_for_session(self, day):
+        def load():
+            try:
+                url = TPEX_OTC_URL.format(_quote_date(day).replace("-", "/"))
+                return parse_tpex_otc(self._fetch_json(url, timeout=3), day)
+            except (requests.RequestException, ValueError):
+                return []
+
+        # A delayed publication is common right after market close.
+        key = "tpex_report:" + day
+        with self._lock:
+            for old in list(self._cache):
+                if old.startswith("tpex_report:") and old != key:
+                    del self._cache[old]
+        return self._cached(key, lambda rows: 600 if rows else 60, load)
 
     def _holder_distribution(self) -> Dict[str, Dict[str, Any]]:
         return self._cached(
@@ -801,14 +919,15 @@ class MarketInsightsService:
         return dataset[code]
 
     def industry_performance(self, limit: int = 10) -> Dict[str, Any]:
-        daily = self._twse_daily()
+        quotes = self._market_resources({}, SNAPSHOT_DEADLINE_SECONDS)
+        daily = quotes["twse_daily"][1] or []
         companies = self._listed_companies()
-        tpex_included = False
         datasets = [("上市", daily)]
         try:
-            tpex_daily = self._tpex_daily()
-            companies = companies + self._tpex_companies()
-            datasets.append(("上櫃", tpex_daily))
+            tpex_daily = quotes["tpex_daily"][1]
+            if tpex_daily:
+                companies = companies + self._tpex_companies()
+                datasets.append(("上櫃", tpex_daily))
         except (requests.RequestException, ValueError):
             # Keep the listed-market ranking available during a TPEx outage.
             pass
@@ -898,22 +1017,40 @@ class MarketInsightsService:
         loaders = {
             "listed_companies": self._listed_companies,
             "tpex_companies": self._tpex_companies,
-            "twse_daily": self._twse_daily,
-            "tpex_daily": self._tpex_daily,
             "holders": self._holder_distribution,
             "news": self._recent_news,
         }
         if not include_holders:
             del loaders["holders"]
-        return self._parallel_resources(loaders, deadline_seconds)
+        return self._market_resources(loaders, deadline_seconds)
+
+    def _market_resources(self, loaders, deadline_seconds):
+        # Start a dated fallback as soon as both quotes finish, in parallel with
+        # slower profile/news calls. Never extend the caller's total deadline.
+        deadline = time.monotonic() + deadline_seconds
+        quotes = {"twse_daily": self._twse_daily, "tpex_daily": self._tpex_daily}
+        futures = {k: SNAPSHOT_EXECUTOR.submit(fn) for k, fn in {**quotes, **loaders}.items()}
+        result = self._collect({k: futures.pop(k) for k in quotes}, deadline - time.monotonic())
+        listed = result["twse_daily"][1] or []
+        otc = result["tpex_daily"][1] or []
+        if listed and time.monotonic() < deadline:
+            day = _display_date(listed[0].get("Date"))
+            if day and (not otc or _display_date(otc[0].get("Date")) < day):
+                futures["report"] = SNAPSHOT_EXECUTOR.submit(self._tpex_for_session, day)
+        result.update(self._collect(futures, deadline - time.monotonic()))
+        report = result.pop("report", None)
+        if report and report[1]:
+            result["tpex_daily"] = report
+        return result
 
     @staticmethod
     def _parallel_resources(loaders, deadline_seconds):
-        futures = {
-            key: SNAPSHOT_EXECUTOR.submit(loader)
-            for key, loader in loaders.items()
-        }
-        wait(futures.values(), timeout=max(0.001, deadline_seconds))
+        futures = {k: SNAPSHOT_EXECUTOR.submit(fn) for k, fn in loaders.items()}
+        return MarketInsightsService._collect(futures, deadline_seconds)
+
+    @staticmethod
+    def _collect(futures, deadline_seconds):
+        wait(futures.values(), timeout=max(0, deadline_seconds))
 
         resources: Dict[str, tuple[bool, Any, bool]] = {}
         for key, future in futures.items():
@@ -1206,4 +1343,6 @@ class MarketInsightsService:
         }
 
 
-market_insights = MarketInsightsService()
+market_insights = MarketInsightsService(
+    names_seed=json.loads(Path(__file__).with_name("stock_names_seed.json").read_text(encoding="utf8"))
+)
