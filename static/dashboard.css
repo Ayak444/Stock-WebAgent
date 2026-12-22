@@ -153,7 +153,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,su
 .app .kline-toolbar .range-btn{font-size:13px}
 .kline-actions button:enabled:hover,.app .kline-toolbar .range-btn:hover{color:var(--accent);border-color:var(--accent)}
 .kline-actions button[aria-pressed=true],.app .kline-toolbar .range-btn.active{color:var(--accent);background:var(--raised);border-color:var(--accent)}
-.kline-actions button:disabled{opacity:.55;cursor:default}
+.kline-actions button:disabled{background:var(--surface);color:var(--slate-600);border-style:dashed;cursor:not-allowed}
 #kline-draw[aria-pressed=true]{border-color:var(--gold);color:var(--gold)}
 #kline-readout{gap:4px 16px;color:var(--paper);border-top:1px solid var(--rule);padding-top:12px;margin-top:12px;font-size:14px}
 #kline-readout time{color:var(--gold)}
