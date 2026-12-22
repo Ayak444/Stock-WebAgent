@@ -17,6 +17,7 @@ from collections import defaultdict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
 import requests
@@ -77,7 +78,15 @@ HOLDER_GROUPS = (
 AMBIGUOUS_STOCK_NAMES = {
     "三星", "世界", "材料", "統一", "聯合", "中華", "台灣", "國際",
     "大成", "大同", "巨大", "環球", "東方", "第一", "全國",
-    "時報",
+    "時報", "全台", "國眾", "信義", "新建", "互動", "全新", "全域", "幸福", "數字",
+    "新興", "大量", "光環", "創意", "安心", "南港", "國產", "宏觀", "地球", "冠軍",
+}
+
+# Keep real company mentions even when the short form is a place or common word.
+NEWS_COMPANY_NAMES = {
+    "全台": "全台晶像", "國眾": "國眾電腦", "信義": "信義房屋", "新建": "新亞建設",
+    "互動": "互動國際", "全新": "全新光電", "數字": "數字科技", "安心": "安心食品",
+    "南港": "南港輪胎", "創意": "創意電子", "國產": "國產建材",
 }
 
 # Quantities and dates can coincide with a security code (e.g. 1236 points).
@@ -90,6 +99,7 @@ NEWS_QUANTITY_AFTER = re.compile(
 NEWS_CURRENCY_BEFORE = re.compile(r"(?:[$＄]|新台幣|台幣|美元|美金|港幣|人民幣)\s*$")
 NEWS_DECIMAL_BEFORE = re.compile(r"\d\.$")
 NEWS_EXPLICIT_SUFFIX = re.compile(r"^\.TW(?:O)?(?![A-Z0-9])", re.IGNORECASE)
+NEWS_TAINAN_COMPANY = re.compile(r"台南\s*(?:企業|股價|股票|股利|財報|法說|董事會|營收)")
 NEWS_TIMES_COMPANY = re.compile(r"(?<!工商)時報\s*(?:文化|出版|公司|董事|營收|獲利|股價|股票)")
 
 
@@ -197,6 +207,12 @@ def _quote_rows(rows, source):
         seen.add(code)
         result.append({"Date": day, "Code": code, "Name": row.get("Name") or row.get("CompanyName"),
                        "ClosingPrice": close, "Change": change, "source": source})
+        for key, raw in (("Volume", row.get("TradeVolume", row.get("TradingShares"))),
+                         ("Turnover", row.get("TradeValue", row.get("TransactionAmount"))),
+                         ("Shares", row.get("Capitals"))):
+            value = _number(raw, -1)
+            if value >= 0 and value == int(value):
+                result[-1][key] = int(value)
     if not any(row["Change"] is not None for row in result):
         raise ValueError("no usable market quotes")
     return result
@@ -236,7 +252,9 @@ def parse_twse_mi_index(payload):
         if change < 0 or not (sign in ("+", "-") or (not sign and change == 0)):
             change = math.nan  # X, ex-dividend or missing direction
         rows.append({"Date": day, "Code": code, "Name": name, "ClosingPrice": close,
-                     "Change": -change if sign == "-" else change})
+                     "Change": -change if sign == "-" else change,
+                     "TradeVolume": values[fields.index("成交股數")] if "成交股數" in fields else None,
+                     "TradeValue": values[fields.index("成交金額")] if "成交金額" in fields else None})
     return _quote_rows(rows, "臺灣證券交易所 MI_INDEX")
 
 
@@ -269,6 +287,10 @@ def parse_tpex_otc(payload, day):
         if not re.fullmatch(r"(?:[+-][0-9,]+(?:[.][0-9]+)?|0(?:[.]0+)?)", change):
             change = None
         quotes.append({"Date": day, "Code": code, "Name": name, "Close": close, "Change": change})
+        for field, key in (("成交股數", "TradingShares"), ("成交金額(元)", "TransactionAmount"),
+                           ("發行股數", "Capitals")):
+            if field in fields and fields.index(field) < len(row):
+                quotes[-1][key] = row[fields.index(field)]
     return _quote_rows(quotes, "證券櫃檯買賣中心 每日收盤行情（不含定價，備援）")
 
 
@@ -293,14 +315,32 @@ def same_date_market_rows(datasets, target_date=None):
                       "excluded_markets": excluded, "market_dates": {n: d for n, _, d in dated}}
 
 
+def _news_link_key(link):
+    try:
+        parts = urlsplit(link)
+        query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                 if not key.lower().startswith("utm_") and key.lower() not in {"fbclid", "gclid"}]
+        return parts._replace(query=urlencode(query), fragment="").geturl()
+    except ValueError:
+        return link
+
+
+def _news_publisher(source):
+    name = str(source or "").removesuffix("（Google 新聞彙整）").strip()
+    return {"Yahoo股市": "Yahoo 財經", "自由財經": "自由時報財經"}.get(name, name)
+
+
 def recent_unique_news(items, now_ts=None):
     now_ts = datetime.now(timezone.utc).timestamp() if now_ts is None else now_ts
     seen, result = set(), []
     for item in sorted(items, key=lambda x: _number(x.get("published_ts")), reverse=True):
         ts = _number(item.get("published_ts"))
         title = str(item.get("title", "")).strip()
-        link = str(item.get("link", "")).strip()
-        key = (re.sub(r"\s+", "", title).casefold())
+        link = _news_link_key(str(item.get("link", "")).strip())
+        publisher = str(item.get("source") or "").removesuffix("（Google 新聞彙整）").strip()
+        if publisher:
+            title = title.removesuffix(" - " + publisher).strip()
+        key = re.sub(r"\s+", "", title).casefold()
         if not title or not ts or not 0 <= now_ts - ts <= 72 * 3600 or key in seen:
             continue
         if link and link in seen:
@@ -465,9 +505,43 @@ def normalize_tpex_companies(rows: Iterable[Mapping[str, Any]]) -> List[Dict[str
             "公司簡稱": row.get("公司簡稱") or row.get("CompanyAbbreviation", ""),
             "公司名稱": row.get("公司名稱") or row.get("CompanyName", ""),
             "產業別": row.get("產業別") or row.get("SecuritiesIndustryCode", ""),
+            **({"IssueShares": row["IssueShares"], "出表日期": row.get("Date")} if row.get("IssueShares") else {}),
         }
         for row in rows
     ]
+
+
+def _name_mention(text, name, longer_names=()):
+    if not name:
+        return False
+    if name in NEWS_COMPANY_NAMES and NEWS_COMPANY_NAMES[name] in text:
+        return True
+    if name not in text:
+        return False
+    if name == "時報":
+        return bool(NEWS_TIMES_COMPANY.search(text))
+    if name == "台南":
+        return bool(NEWS_TAINAN_COMPANY.search(text))
+    if name in AMBIGUOUS_STOCK_NAMES:
+        return False
+    # Remove longer names first. A later standalone occurrence still counts.
+    if name == "聯發":
+        text = text.replace("聯發科", "")
+    for longer in longer_names:
+        text = text.replace(longer, "")
+    return name in text
+
+
+def _longer_names(names):
+    names = set(names)
+    overlaps = defaultdict(set)
+    for name in names:
+        for start in range(len(name)):
+            for end in range(start + 2, len(name) + 1):
+                short = name[start:end]
+                if short != name and short in names:
+                    overlaps[short].add(name)
+    return {short: sorted(matches, key=len, reverse=True) for short, matches in overlaps.items()}
 
 
 def rank_trending_stocks(
@@ -488,6 +562,7 @@ def rank_trending_stocks(
 
     # Most articles mention only a few issuers. Compile boundary checks on
     # first use and reuse those patterns only within this ranking pass.
+    longer_names = _longer_names(name for _, name in profiles)
     code_patterns = {}
     stats: Dict[str, Dict[str, Any]] = {}
     for article in recent_unique_news(news_items, now_ts):
@@ -503,9 +578,7 @@ def rank_trending_stocks(
                 if code not in code_patterns:
                     code_patterns[code] = re.compile(rf"(?<!\d){re.escape(code)}(?!\d)")
                 code_match = _news_code_mention(text, code_patterns[code])
-            name_match = name not in AMBIGUOUS_STOCK_NAMES and name in text
-            if name == "時報":
-                name_match = bool(NEWS_TIMES_COMPANY.search(text))
+            name_match = _name_mention(text, name, longer_names.get(name, ()))
             if code_match or name_match:
                 mentioned.append((code, name))
         for code, name in set(mentioned):
@@ -524,7 +597,7 @@ def rank_trending_stocks(
             recency_boost = max(0.0, 1.0 - age_hours / 72.0)
             item["mention_count"] += 1
             item["weighted_score"] += 1.0 + recency_boost
-            source = str(article.get("source", "")).strip()
+            source = _news_publisher(article.get("source"))
             if source:
                 item["sources"].add(source)
             if published_ts >= item["latest_ts"]:
@@ -582,10 +655,12 @@ def analyze_stock_news_attention(
     ticker: str,
     name: str = "",
     *,
+    longer_names=(),
     now_ts: float | None = None,
 ) -> Dict[str, Any]:
     """Summarize one stock's unique article mentions from the last 72 hours."""
     now_ts = now_ts or datetime.now(timezone.utc).timestamp()
+    code_pattern = re.compile(rf"(?<!\d){re.escape(ticker)}(?!\d)")
     articles = []
     for article in recent_unique_news(news_items, now_ts):
         published_ts = _number(article.get("published_ts"), math.nan)
@@ -597,8 +672,8 @@ def analyze_stock_news_attention(
         title = str(article.get("title", "")).strip()
         summary = str(article.get("summary", "")).strip()
         text = f"{title} {summary}"
-        ticker_match = bool(re.search(rf"(?<!\d){re.escape(ticker)}(?!\d)", text))
-        name_match = bool(name and name not in AMBIGUOUS_STOCK_NAMES and name in text)
+        ticker_match = _news_code_mention(text, code_pattern)
+        name_match = _name_mention(text, name, longer_names)
         if not ticker_match and not name_match:
             continue
         articles.append({
@@ -610,7 +685,7 @@ def analyze_stock_news_attention(
         })
 
     articles.sort(key=lambda item: item["published_ts"], reverse=True)
-    sources = sorted({item["source"] for item in articles if item["source"]})
+    sources = sorted({_news_publisher(item["source"]) for item in articles if item["source"]})
     return {
         "mention_count": len(articles),
         "source_count": len(sources),
@@ -662,6 +737,8 @@ class MarketInsightsService:
     def __init__(self, names_seed=None) -> None:
         self._names = None
         self._industry_seed = {}
+        self._shares_seed = {}
+        self._share_dates = {}
         self._seed_date = None
         self._names_refreshing = False
         self._names_due = 0.0
@@ -674,6 +751,16 @@ class MarketInsightsService:
                     # A clock skew or invalid date must not prevent app startup.
                     self._seed_date = None
             if self._seed_date:
+                for market, entries in names_seed.get("shares", {}).items():
+                    try:
+                        stamp = _quote_date(names_seed.get("share_dates", {}).get(market))
+                    except ValueError:
+                        continue
+                    self._share_dates[market] = stamp
+                    self._shares_seed[market] = {
+                        code: count for code, count in entries.items()
+                        if code in markets.get(market, {}) and type(count) is int and count > 0
+                    }
                 self._industry_seed = {
                     market: {
                         code: (markets[market][code], industry)
@@ -1353,7 +1440,10 @@ class MarketInsightsService:
         unavailable_news_sources = list(news_bundle.get("unavailable_sources", []))
         if news_ok and successful_news_sources:
             news_items = list(news_bundle.get("items", []))
-            attention = analyze_stock_news_attention(news_items, code, name)
+            longer = {str(row.get("公司簡稱") or "") for row in listed_companies + tpex_companies}
+            overlaps = sorted((other for other in longer if name and name != other and name in other),
+                              key=len, reverse=True)
+            attention = analyze_stock_news_attention(news_items, code, name, longer_names=overlaps)
             newest_ts = max(
                 (_number(item.get("published_ts")) for item in news_items),
                 default=0,

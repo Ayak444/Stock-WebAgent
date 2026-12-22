@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Annotated, Literal
 
@@ -15,7 +16,8 @@ BUILD_FILE = Path(__file__).resolve().parent / "build" / "market-insights.json"
 HANDOFF_HOST = "ayak4-trading-strategy-bot-l4oa.onrender.com"
 HANDOFF_URL = f"https://{HANDOFF_HOST}/api/market-insights?cached_only=true"
 MAX_BYTES = 128 * 1024
-MAX_AGES = {"build": 600, "handoff": 180}
+DISK_FILE = BUILD_FILE.with_name("market-insights-runtime.json")
+MAX_AGES = {"build": 600, "handoff": 180, "disk": 180}
 MARKETS = {"上市", "上櫃"}
 TAIPEI = timezone(timedelta(hours=8))
 Text = Annotated[str, Field(min_length=1)]
@@ -122,12 +124,56 @@ def valid_snapshot(payload, trigger, now):
         return False
 
 
-def load_build():
-    if not BUILD_FILE.is_file():
+def _load_file(path):
+    if not path.is_file():
         return None
-    with BUILD_FILE.open("rb") as handle:
+    with path.open("rb") as handle:
         raw = handle.read(MAX_BYTES + 1)
     return json.loads(raw) if len(raw) <= MAX_BYTES else None
+
+
+def load_build():
+    return _load_file(BUILD_FILE)
+
+
+def load_disk():
+    try:
+        return _load_file(DISK_FILE)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def save_disk(payload):
+    """Atomically replace only a validated public aggregate, keeping its original age."""
+    now = datetime.now(timezone.utc)
+    if not valid_snapshot(payload, "disk", now):
+        return False
+    stamp = payload["cache"]["generated_at"]
+    public = {"status": "success", "data": payload["data"], "unavailable": [],
+              "cache": {"generated_at": stamp}}
+    raw = json.dumps(public, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(raw) > MAX_BYTES:
+        return False
+    previous = load_disk()
+    if valid_snapshot(previous, "disk", now):
+        def revision(snapshot):
+            return (snapshot["data"]["industries"]["as_of"],
+                    datetime.fromisoformat(snapshot["cache"]["generated_at"]))
+        if revision(previous) >= revision(public):
+            return False
+    DISK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=DISK_FILE.parent, delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, DISK_FILE)
+        return True
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def load_handoff():

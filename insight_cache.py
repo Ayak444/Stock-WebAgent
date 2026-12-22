@@ -20,7 +20,8 @@ class OverviewCache:
     RETRY = 15
     MAX_AGE = 180
 
-    def __init__(self, loader, clock=time.monotonic, *, bootstrap=None):
+    def __init__(self, loader, clock=time.monotonic, *, bootstrap=None, persist=None):
+        self._persist = persist
         self._bootstrap = bootstrap or {}
         self._ready = None
         self._max_age = self.MAX_AGE
@@ -110,6 +111,15 @@ class OverviewCache:
                 self._flight = None
                 self._notify_readers()
             flight.set_result(None)
+        # Neither a full disk nor a slow filesystem should delay HTTP responses.
+        if self._persist:
+            try:
+                snapshot = self.cached_only()
+                if (snapshot and snapshot["status"] == "success"
+                        and snapshot["cache"]["trigger"] not in MAX_AGES):
+                    self._persist(snapshot)
+            except Exception:
+                logger.warning("Market overview disk cache unavailable")
 
     def _publish(self, result, trigger):
         now = self._clock()

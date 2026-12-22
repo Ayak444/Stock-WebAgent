@@ -5,14 +5,17 @@ import logging
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import JSONResponse
 
-from insight_bootstrap import load_build, load_handoff
+from insight_bootstrap import load_build, load_disk, load_handoff, save_disk
 from insight_cache import OverviewCache
+from market_heatmap import Period, heatmap
 from market_insights import market_insights
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 overview_cache = OverviewCache(
-    lambda: market_insights.overview(), bootstrap={"build": load_build, "handoff": load_handoff},
+    lambda: market_insights.overview(),
+    bootstrap={"disk": load_disk, "build": load_build, "handoff": load_handoff},
+    persist=save_disk,
 )
 
 
@@ -27,6 +30,16 @@ async def get_market_insights(cached_only: bool = False):
             "status": "unavailable", "message": "市場洞察暫時無法取得，請稍後重試。",
         })
     return result
+
+
+@router.get("/api/market-heatmap")
+def get_market_heatmap(period: Period = "1d"):
+    """Official common-stock market caps and unadjusted close-to-close returns."""
+    try:
+        return JSONResponse(heatmap(market_insights, period))
+    except TimeoutError:
+        return JSONResponse({"status": "unavailable", "message": "行情更新中，請稍後重試。"},
+                            status_code=503)
 
 
 @router.get("/api/market-calendar")

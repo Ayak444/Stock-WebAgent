@@ -475,6 +475,12 @@ def daily_analysis_task():
     desc = notifier.format_analysis(results)
     notifier.send(f"📊 台股分析 {datetime.now().strftime('%Y-%m-%d')}", desc)
 
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    return FileResponse("static/sw.js", media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/")
 @app.head("/")
 def root():
