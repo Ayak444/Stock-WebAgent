@@ -38,9 +38,7 @@ def _base_date(service, period, as_of):
     day = date.fromisoformat(as_of)
     prior = day.replace(day=1) - timedelta(days=1)
     if period == "5d":
-        sessions = _sessions(service, day)
-        if not sessions or sessions[-1] != day:
-            raise ValueError("calendar missing latest session")
+        sessions = _sessions(service, day, require_target=True)
         if len(sessions) < 6:
             sessions = _sessions(service, prior) + sessions
         if len(sessions) < 6:
@@ -56,18 +54,25 @@ def _base_date(service, period, as_of):
     return sessions[-1].isoformat()
 
 
-def _sessions(service, target):
+def _sessions(service, target, *, require_target=False):
+    # Only the latest 5d session is known to be a trading day. Month/year
+    # cutoffs may fall on a holiday and can legitimately end before target.
+    def usable(days):
+        return days is not None and (not require_target or (bool(days) and days[-1] == target))
+
     observed = calendar_days(target)
-    if observed is not None:
+    if usable(observed):
         return observed
 
     def load():
         try:
-            return _fetch_sessions(service, target)
+            days = _fetch_sessions(service, target)
+            return days if usable(days) else None
         except (LookupError, ValueError, TypeError, TimeoutError, OSError):
             return None
 
-    result = _dated_cache(service, "calendar", target.isoformat(), load)
+    namespace = "calendar-current" if require_target else "calendar"
+    result = _dated_cache(service, namespace, target.isoformat(), load)
     if result is None:
         raise ValueError("calendar unavailable")
     return result
