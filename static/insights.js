@@ -28,16 +28,15 @@ async function fetchMarketInsights(force = false) {
   document.getElementById('industry-as-of').textContent = industries.as_of ? `${industries.as_of} · ${industries.market || ''}` : '資料暫缺';
   if (industryItems.length) {
     industriesBox.innerHTML = `<div style="overflow-x:auto"><table class="data-table">
-      <thead><tr><th>#</th><th>產業</th><th style="text-align:right">平均</th><th style="text-align:right">上漲/樣本</th></tr></thead>
+      <thead><tr><th>#</th><th>產業</th><th style="text-align:right">平均漲跌幅</th></tr></thead>
       <tbody>${industryItems.map((item, index) => {
-        const change = Number(item.average_change) || 0;
-        const color = change >= 0 ? 'var(--red-400)' : 'var(--green-400)';
+        const change = homeFinite(item.average_change);
+        const color = change > 0 ? 'var(--red-400)' : change < 0 ? 'var(--green-400)' : 'var(--ink)';
         const leader = (item.leaders || [])[0];
         return `<tr>
           <td>${index + 1}</td>
-          <td><strong style="color:#fff">${escapeRoutingText(item.industry)}</strong><br><span style="font-size:11px;color:var(--slate-500)">${leader ? `領漲 ${escapeRoutingText(leader.ticker)} ${escapeRoutingText(leader.name)} ${Number(leader.pct_change) >= 0 ? '+' : ''}${Number(leader.pct_change).toFixed(2)}%` : ''}</span></td>
-          <td style="text-align:right;color:${color};font-weight:700">${change >= 0 ? '+' : ''}${change.toFixed(2)}%<br><span style="font-size:10px;color:var(--slate-500);font-weight:400">中位 ${Number(item.median_change).toFixed(2)}%</span></td>
-          <td style="text-align:right">${insightNumber(item.advancers)} / ${insightNumber(item.company_count)}</td>
+          <td><strong style="color:#fff">${escapeRoutingText(item.industry)}</strong>${industryMeter(change, industryItems)}<span style="display:block;font-size:12px;color:var(--ink)">${leader ? `領漲 ${escapeRoutingText(leader.ticker)} ${escapeRoutingText(leader.name)} ${Number(leader.pct_change) >= 0 ? '+' : ''}${Number(leader.pct_change).toFixed(2)}%` : ''}</span></td>
+          <td style="text-align:right;color:${color};font-weight:700">${change === null ? '—' : (change > 0 ? '+' : '') + change.toFixed(2) + '%'}<br><span style="font-size:12px;color:var(--ink);font-weight:400">中位 ${homeFinite(item.median_change) === null ? '—' : Number(item.median_change).toFixed(2) + '%'}</span><small>上漲 ${escapeRoutingText(item.advancers ?? "—")} / ${escapeRoutingText(item.company_count ?? "—")} 家</small></td>
         </tr>`;
       }).join('')}</tbody></table></div>
       <div style="font-size:11px;color:var(--slate-500);margin-top:12px">${escapeRoutingText(industries.ranking_method || '')}；資料來源：${escapeRoutingText(industries.source || '')}</div>`;
@@ -54,10 +53,10 @@ async function fetchMarketInsights(force = false) {
       const headlineHtml = link
         ? `<a data-safe-url="${escapeRoutingText(link)}" style="color:var(--slate-400);text-decoration:none">${headline}</a>`
         : `<span style="color:var(--slate-400)">${headline}</span>`;
-      return `<div style="display:grid;grid-template-columns:34px 1fr auto;gap:10px;align-items:center;padding:11px 0;border-bottom:1px solid var(--glass-border)">
-        <div style="width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(249,115,22,.12);color:var(--orange-400);font-weight:800">${index + 1}</div>
-        <div><div style="color:#fff;font-weight:700">${escapeRoutingText(item.ticker)} ${escapeRoutingText(item.name)}</div><div style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:300px">${headlineHtml}</div></div>
-        <div style="text-align:right"><strong style="color:var(--orange-400)">${insightNumber(item.mention_count)} 則</strong><br><span style="font-size:10px;color:var(--slate-500)">${insightNumber(item.source_count)} 個來源</span></div>
+      return `<div style="display:grid;grid-template-columns:30px minmax(0,1fr) auto;gap:10px;align-items:center;padding:11px 0;border-bottom:1px solid var(--glass-border)">
+        <div style="width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--raised);color:var(--accent);font-weight:600">${index + 1}</div>
+        <div><div style="color:#fff;font-weight:700">${escapeRoutingText(item.ticker)} ${escapeRoutingText(item.name)}</div><div style="font-size:13px;overflow-wrap:anywhere;line-height:1.6">${headlineHtml}</div></div>
+        <div style="text-align:right"><strong style="color:var(--gold)">${insightNumber(item.mention_count)} 則</strong><br><span style="font-size:10px;color:var(--slate-500)">${insightNumber(item.source_count)} 個來源</span></div>
       </div>`;
     }).join('') + `<div style="font-size:11px;color:var(--slate-500);margin-top:12px">分析 ${insightNumber(trending.article_count)} 則新聞 · ${escapeRoutingText(trending.ranking_method || '')}</div>`;
     bindSafeExternalLinks(trendingBox);
@@ -180,15 +179,69 @@ async function fetchStockSnapshot() {
   button.disabled = false;
 }
 
-function homeIndicatorHtml(name, value, primary = false) {
+const marketWindows = [5, 22, 60];
+let marketDays = 22;
+let selectedMarket = '台灣加權';
+
+function marketPlot(points, full) {
+  if (points.length < 2) return '<span class="macro-empty">走勢資料不足</span>';
+  const values = points.map(pair => pair[1]);
+  const low = Math.min(...values), high = Math.max(...values);
+  const line = values.map((price, i) => {
+    const y = high === low ? 100 : 188 - 176 * (price - low) / (high - low);
+    return `${(600 * i / (values.length - 1)).toFixed(2)},${y.toFixed(2)}`;
+  }).join(' ');
+  const grid = full ? `<path d="M0 12H600 M0 56H600 M0 100H600 M0 144H600 M0 188H600" stroke="var(--rule)" vector-effect="non-scaling-stroke"/>
+    <polygon points="0,200 ${line} 600,200" fill="currentColor" opacity=".08"/>` : '';
+  const svg = `<svg aria-hidden="true" viewBox="0 0 600 200" preserveAspectRatio="none">${grid}
+    <polyline points="${line}" stroke="currentColor" stroke-width="${full ? 2.4 : 1.5}" fill="none" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>`;
+  if (!full) return svg;
+  return `${svg}<span class="macro-axis"><span>${homeDateLabel(points[0][0]).split(' ')[0]}</span>
+    <span>低 ${fmt(low)}　高 ${fmt(high)}</span><span>${points.length} 筆</span></span>`;
+}
+
+function homeIndicatorHtml(name, value, index = 0, full = false) {
   const val = value || {};
   const price = homeFinite(val.price), change = homeFinite(val.change), percent = homeFinite(val.pct_change);
   const available = val.available !== false && price !== null && price > 0;
-  const color = available && change !== null ? (change > 0 ? 'var(--red-400)' : change < 0 ? 'var(--green-400)' : 'var(--slate-400)') : 'var(--slate-400)';
-  const changeText = available && change !== null ? `${change > 0 ? '+' : ''}${fmt(change)}` : '—';
-  const percentText = available && percent !== null ? `${percent > 0 ? '+' : ''}${fmt(percent)}%` : '—';
-  const dateParts = homeDateLabel(val.as_of).split(/\s+/).map(part => `<span class="home-date-part">${escapeRoutingText(part)}</span>`).join(' ');
-  return `<article class="stat-card home-indicator${primary ? ' primary' : ''}"><h4 class="home-indicator-name">${escapeRoutingText(name)}</h4><div class="home-indicator-value">${available ? fmt(price) : '—'}</div><div class="home-indicator-change" style="color:${color}">${changeText} <span>（${percentText}）</span></div><p class="home-indicator-meta">資料日：${dateParts}<br>${escapeRoutingText(val.source || '來源未提供')}${!available ? '；行情暫缺' : change === null || percent === null ? '；缺少可比較的前值' : ''}</p></article>`;
+  const signed = number => available && number !== null ? (number > 0 ? '+' : '') + fmt(number) : '—';
+  const trend = available && change > 0 ? 'gain' : available && change < 0 ? 'loss' : '';
+  const points = available && Array.isArray(val.history) ? val.history.slice(-marketDays).filter(pair =>
+    Array.isArray(pair) && homeTimestamp(pair[0]) && Number.isFinite(pair[1]) && pair[1] > 0) : [];
+  const provenance = escapeRoutingText(homeDateLabel(val.as_of) + '　' + (val.source || '來源未提供')
+    + (!available ? '；行情暫缺' : change === null || percent === null ? '；缺少可比較的前值' : ''));
+  const figures = `<strong>${available ? fmt(price) : '—'}</strong><span class="quote-change ${trend}">${signed(change)} <span>${signed(percent)}${available && percent !== null ? '%' : ''}</span></span>`;
+  if (!full) return `<button class="quote-tile" data-market="${index}" aria-pressed="${name === selectedMarket}" title="${provenance}">
+    <span>${escapeRoutingText(name)}</span>${figures}<span class="spark ${trend}">${marketPlot(points, false)}</span></button>`;
+  const ranges = marketWindows.map((days, i) => `<button data-window="${days}" aria-pressed="${days === marketDays}">${['近週','近月','近季'][i]}</button>`).join('');
+  return `<section class="macro-focus"><div class="macro-tools"><h4>${escapeRoutingText(name)}</h4><div>${ranges}</div></div>
+    ${figures}<div class="macro-plot">${marketPlot(points, true)}</div>
+    <p>${provenance}</p></section>`;
+}
+
+function renderMarketBoard(container, data) {
+  const names = ['台灣加權', '費城半導體', 'S&P 500', 'VIX 恐慌', '台積電 ADR', '輝達', '日經 225', '韓國綜合'];
+  const quotes = names.map(name => data[name] || (name === '輝達' && data['輝達 NVDA']));
+  function render() {
+    const selected = names.indexOf(selectedMarket);
+    container.innerHTML = `<div class="market-board">
+      ${homeIndicatorHtml(selectedMarket, quotes[selected], selected, true)}
+      <div class="quote-grid">${names.map((name, i) => homeIndicatorHtml(name, quotes[i], i)).join('')}</div></div>
+      <p class="read-meta">選取指標查看走勢與資料來源。近週、近月、近季最多顯示 5、22、60 筆日線，漲跌為單日變動。各市場日期可能不同，並非即時報價。</p>`;
+  }
+  render();
+  container.onclick = event => {
+    const button = event.target.closest('button[data-market],button[data-window]');
+    if (!button) return;
+    const isMarket = button.hasAttribute('data-market');
+    if (isMarket) selectedMarket = names[Number(button.dataset.market)];
+    else marketDays = Number(button.dataset.window);
+    render();
+    const selector = isMarket ? '[data-market]' : '[data-window]';
+    container.querySelector(selector + '[aria-pressed=true]').focus({preventScroll: true});
+    const chart = container.querySelector('.macro-focus');
+    if (isMarket && chart.getBoundingClientRect().top < 0) chart.scrollIntoView({block:'center'});
+  };
 }
 
 async function fetchRankings() {
@@ -199,11 +252,7 @@ async function fetchRankings() {
   try {
     const result = await apiCall('/macro');
     if (result.status !== 'success' || !result.data || !Object.keys(result.data).length) { container.textContent = result.message || '市場指標暫時沒有可用資料。'; return; }
-    const data = result.data;
-    const primary = ['台灣加權', '費城半導體', 'S&P 500', 'VIX 恐慌'];
-    const main = primary.map((name, index) => homeIndicatorHtml(name, data[name], index === 0)).join('');
-    const remaining = Object.entries(data).filter(([name]) => !primary.includes(name));
-    container.innerHTML = `<div class="home-market-grid">${main}</div>${remaining.length ? `<details class="home-more"><summary>其他市場指標（${remaining.length} 項）</summary><div class="grid grid-4">${remaining.map(([name, value]) => homeIndicatorHtml(name, value)).join('')}</div></details>` : ''}<p class="read-meta">依各來源最近可用的日線資料顯示；不同市場日期可能不同，並非即時報價。</p>`;
+    renderMarketBoard(container, result.data);
   } catch (_) { container.textContent = '市場指標暫時無法取得，請稍後更新指標。'; }
   finally { homeMacroLoading = false; }
 }

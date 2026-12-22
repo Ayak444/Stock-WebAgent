@@ -129,7 +129,17 @@ def macro_quote(payload, expected_symbol=None):
             previous = finite_number(closes[-2], positive=True) if len(closes) > 1 else None
             source = "Yahoo Finance daily chart"
         change = price - previous if previous is not None else None
-        return {"available": True, "price": round(price,2),
+        # Keep a bounded, ordered series from this very response. The current
+        # point may be a validated regular-session quote rather than a close.
+        history = []
+        for raw_ts, raw_close in zip(timestamps[-60:-1], closes[-60:-1]):
+            stamp = finite_number(raw_ts, positive=True)
+            close = finite_number(raw_close, positive=True)
+            if (stamp and close and 0 < ts - stamp <= 100 * 86400
+                    and (not history or stamp > history[-1][0])):
+                history.append([int(stamp), round(close, 2)])
+        history.append([int(ts), round(price, 2)])
+        return {"available": True, "price": round(price,2), "history": history,
                 "change": round(change,2) if change is not None else None,
                 "pct_change": round(change / previous * 100,2) if previous else None,
                 "reason": None if previous else "previous_quote_unavailable",

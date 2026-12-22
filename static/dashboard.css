@@ -1,11 +1,11 @@
 /* ===== Shared dashboard reading and layout ===== */
-.app{--slate-500:#a1adc0;--slate-600:#72829b;font-size:15px;line-height:1.6}
-.app .content{overflow-x:hidden;scrollbar-gutter:stable}
+.app{--slate-500:var(--ink);--slate-600:var(--field-edge);font-size:15px;line-height:1.6}
+.app .content{overflow-x:clip;scrollbar-gutter:stable}
 .app .page{max-width:1440px;width:100%;margin-inline:auto;padding:32px}
 .app .page-header{gap:16px;margin-bottom:28px}
 .app .page-header h2{font-size:26px;line-height:1.4;letter-spacing:-.5px}
 .app .page-header .sub{font-size:14px;line-height:1.7;margin-top:6px}
-.app .card,.app .stat-card,.app .sentiment-card,.app .backtest-stat{background:#0d1628;border-color:rgba(148,163,184,.2);box-shadow:0 8px 28px rgba(0,0,0,.15)}
+.app .card,.app .stat-card,.app .sentiment-card,.app .backtest-stat{background:var(--navy);border-color:var(--edge-20);box-shadow:0 8px 28px var(--shadow-15)}
 .app .card{margin-bottom:24px}
 .app .card-header{padding:20px 24px;font-size:17px;line-height:1.5;gap:12px;flex-wrap:wrap}
 .app .card-body{padding:24px}
@@ -19,11 +19,11 @@
 .app .home-reading-grid .card{margin:0}
 .app .nav-btn{font-size:14px;min-height:46px}
 .app .nav-section{font-size:12px;color:var(--slate-400)}
-.app .nav-btn.active{background:rgba(249,115,22,.13);box-shadow:inset 3px 0 var(--orange-400);color:#fff}
+.app .nav-btn.active{background:var(--accent-13);box-shadow:inset 3px 0 var(--orange-400);color:var(--paper)}
 .app .input,.app select{font-size:15px;min-height:44px;max-width:100%}
 .app label{font-size:13px;line-height:1.6}
 .app .btn-analyze,.app .btn-outline{font-size:14px;min-height:44px;justify-content:center;white-space:normal;line-height:1.5}
-.app .btn-analyze{background:linear-gradient(135deg,#bd4b09,#9a3412);letter-spacing:0}
+.app .btn-analyze{background:var(--raised);letter-spacing:0}
 .app .input-group{min-width:0;gap:12px}
 .app .input-group .input{min-width:0;flex:1}
 .app .position-grid{grid-template-columns:minmax(0,1.5fr) repeat(3,minmax(0,1fr)) auto;gap:12px}
@@ -31,7 +31,7 @@
 .app .advice-box{padding:24px}
 .app .prose,.app .advice-box .desc,.app #sentiment-reasoning{font-size:18px;line-height:1.9;color:var(--slate-200);max-width:74ch;white-space:pre-wrap;overflow-wrap:anywhere}
 .app .read-meta{font-size:12px;line-height:1.75;color:var(--slate-400);overflow-wrap:anywhere;margin-top:16px}
-.app .news-entry{padding:20px;border:1px solid var(--glass-border);border-radius:12px;background:rgba(30,41,59,.25);margin-bottom:16px}
+.app .news-entry{padding:20px;border:1px solid var(--glass-border);border-radius:12px;background:var(--row-25);margin-bottom:16px}
 .app .news-entry:last-child{margin-bottom:0}
 .app .news-entry summary{cursor:pointer;list-style:none;display:flex;flex-direction:column;gap:10px}
 .app .news-entry summary::after{content:'展開摘要 ＋';font-size:12px;color:var(--blue-400)}
@@ -40,7 +40,7 @@
 .app .news-meta{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;font-size:12px;line-height:1.7;color:var(--slate-400)}
 .app .news-headline{display:block;font-size:18px;font-weight:700;color:var(--slate-200);line-height:1.7;overflow-wrap:anywhere;text-decoration:none}
 .app .news-body{border-top:1px solid var(--glass-border);margin-top:16px;padding-top:16px}
-.app .news-tile{padding:20px;background:#101c30}
+.app .news-tile{padding:20px;background:var(--surface)}
 .app .news-tile .prose{font-size:16px;line-height:1.85}
 .app .news-tile .news-headline{font-size:17px;margin-bottom:12px}
 .app #war-news,.app #market-calendar{max-height:none;overflow:visible;padding:24px}
@@ -48,7 +48,7 @@
 .calendar-event{display:grid;grid-template-columns:88px minmax(0,1fr);gap:16px;padding:20px 0;border-bottom:1px solid var(--glass-border)}
 .calendar-event:first-child{padding-top:0}
 .calendar-event time{font-size:14px;font-weight:700;color:var(--slate-200);font-variant-numeric:tabular-nums;line-height:1.7}
-.calendar-event-body{min-width:0;border-left:2px solid rgba(249,115,22,.35);padding-left:16px}
+.calendar-event-body{min-width:0;border-left:2px solid var(--accent-35);padding-left:16px}
 .calendar-event h3{font-size:16px;line-height:1.8;color:var(--slate-200);margin:8px 0;overflow-wrap:anywhere}
 .calendar-source{font-size:13px;line-height:1.7;color:var(--blue-400);text-underline-offset:4px}
 .calendar-note{margin:20px 0 16px;font-size:12px;line-height:1.8;color:var(--slate-400)}
@@ -107,8 +107,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,su
 #page-war .home-section-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
 #page-war .home-market-grid{display:grid;grid-template-columns:minmax(0,1.4fr) repeat(3,minmax(0,1fr));gap:16px}
 #page-war .home-indicator{padding:22px;display:flex;flex-direction:column;gap:12px;min-width:0}
-#page-war .home-indicator.primary{border-color:rgba(251,146,60,.55);background:linear-gradient(135deg,#17243a,#0d1628)}
-#page-war .home-indicator-name{font-size:16px;font-weight:600;color:var(--slate-200)}
+#page-war .home-indicator.primary{border-color:var(--accent-55);background:var(--raised);font-weight:600;color:var(--slate-200)}
 #page-war .home-indicator-value{font-size:30px;font-weight:800;letter-spacing:-.5px;line-height:1.25;overflow-wrap:anywhere}
 #page-war .primary .home-indicator-value{font-size:38px}
 #page-war .home-indicator-change{font-size:15px;line-height:1.7}
@@ -129,7 +128,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,su
 #page-war .news-meta .badge{max-width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere}
 #page-war .home-empty{font-size:16px;line-height:1.8;color:var(--slate-400);padding:8px 0;overflow-wrap:anywhere}
 #page-war .home-ai-blocks>*{font-size:18px;line-height:1.9;color:var(--slate-200);max-width:74ch;overflow-wrap:anywhere;margin-bottom:18px;white-space:pre-wrap}
-#page-war .home-ai-blocks h3,#page-war .home-ai-blocks h4,#page-war .home-ai-blocks h5{font-size:20px;font-weight:700;color:#fff}
+#page-war .home-ai-blocks h3,#page-war .home-ai-blocks h4,#page-war .home-ai-blocks h5{font-size:20px;font-weight:700;color:var(--paper)}
 #page-war .home-ai-blocks ul,#page-war .home-ai-blocks ol{padding-left:24px}
 #page-war .home-ai-original{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:17px;line-height:1.9;color:var(--slate-200);max-width:74ch}
 @media(max-width:1100px){#page-war .home-market-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}

@@ -45,14 +45,30 @@ const count = (text, pattern) => (text.match(pattern) || []).length;
   assert.equal(context.homeDateLabel(null), '日期未提供');
   const missing = context.homeIndicatorHtml('<img src=x>', {price: null, change: 0, pct_change: 0});
   assert.match(missing, /&lt;img src=x&gt;/); assert.match(missing, /行情暫缺/); assert.doesNotMatch(missing, /0\.00|<img/);
-  const macro = Object.fromEntries(['台積電 ADR', '輝達 NVDA', '日經 225', '韓國綜合', '台灣加權', '費城半導體', 'S&P 500', 'VIX 恐慌'].map(name => [name, {price: 100, change: 1, pct_change: 1, as_of: '2025-01-01', source: 'fixture'}]));
+  const macro = Object.fromEntries(['台積電 ADR', '輝達 NVDA', '日經 225', '韓國綜合', '台灣加權', '費城半導體', 'S&P 500', 'VIX 恐慌'].map(name => [name, {price: 100, change: 1, pct_change: 1, history: Array.from({length:60}, (_, i) => [1700000000 + i * 86400, 41 + i]), as_of: '2025-01-01', source: 'fixture'}]));
   responses['/macro'] = {status: 'success', data: macro};
   await context.fetchRankings();
   const indicatorMarkup = el('rankings-content').innerHTML;
-  assert.equal(count(indicatorMarkup.split('<details')[0], /<article/g), 4);
-  assert.equal(count(indicatorMarkup.split('<details')[1], /<article/g), 4);
-  assert.match(indicatorMarkup, /home-indicator primary/); assert.match(indicatorMarkup, /並非即時報價/);
-  assert.doesNotMatch(indicatorMarkup, /<details[^>]*\bopen\b/);
+  assert.equal(count(indicatorMarkup, /class="quote-tile"/g), 8);
+  assert.equal(count(indicatorMarkup, /<polyline/g), 9);
+  assert.match(indicatorMarkup, /22 筆/); assert.match(indicatorMarkup, /並非即時報價/);
+  assert.match(missing, /走勢資料不足/);
+  const board = el('rankings-content');
+  board.querySelector = () => ({focus() {}, getBoundingClientRect: () => ({top: 0})});
+  const click = dataset => board.onclick({target: {closest: () => ({dataset, hasAttribute: () => 'market' in dataset})}});
+  click({market: '7'});
+  assert.ok(board.innerHTML.includes('<h4>韓國綜合</h4>'));
+  for (const days of [5, 60]) {
+    click({window: String(days)});
+    assert.ok(board.innerHTML.includes(days + ' 筆'));
+    assert.equal(board.innerHTML.match(/<polyline points="([^"]+)"/)[1].split(' ').length, days);
+  }
+  assert.deepEqual(calls, ['/macro']);
+  const sample = [{average_change: -2}, {average_change: 4}];
+  assert.match(context.industryMeter(-2, sample), /loss" style="width:50%/);
+  assert.match(context.industryMeter(4, sample), /gain" style="width:100%/);
+  assert.match(context.industryMeter(0, sample), /width:0%/);
+  assert.equal(context.industryMeter(null, sample), '');
 
   // AC-02/06: Top five from one overview, partial sources independent, no per-stock requests.
   const rows = Array.from({length: 7}, (_, index) => ({industry: `industry-${index}`, average_change: index, advancers: 2, company_count: 3}));
@@ -62,6 +78,7 @@ const count = (text, pattern) => (text.match(pattern) || []).length;
   calls = []; await context.fetchHomeOverview();
   assert.deepEqual(calls, ['/api/market-insights']);
   assert.equal(count(el('home-industries').innerHTML, /class="home-rank-row"/g), 5);
+  assert.equal(count(el('home-industries').innerHTML, /class="industry-meter"/g), 5);
   assert.ok(el('home-industries').innerHTML.indexOf('+6.00%') < el('home-industries').innerHTML.indexOf('+5.00%'));
   assert.match(el('home-industries').innerHTML, /&lt;img/); assert.doesNotMatch(el('home-industries').innerHTML, /<img/);
   assert.match(el('home-industries').textContent, /部分市場未納入：上櫃/);

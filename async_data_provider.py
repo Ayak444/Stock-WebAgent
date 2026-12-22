@@ -109,7 +109,7 @@ class AsyncDataProvider:
     async def _fetch_macro_symbol(self, symbol: str, name: str) -> Dict:
         """獲取單個宏觀指標"""
         try:
-            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?range=5d&interval=1d"
+            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?range=3mo&interval=1d"
             data = await self._get_json(url, timeout=8)
             
             return macro_quote(data, expected_symbol=symbol)

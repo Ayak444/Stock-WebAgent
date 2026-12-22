@@ -222,7 +222,9 @@ class MacroIndexTests(unittest.IsolatedAsyncioTestCase):
             expected = {'available': True, 'price': price, 'change': change, 'pct_change': pct,
                         'reason': None, 'source': 'Yahoo Finance 一般交易時段報價',
                         'as_of': '2026-12-16T' + clock + '+00:00'}
-            payload = {'chart': {'result': [self.chart(case)]}}
+            chart = self.chart(case)
+            expected['history'] = [[chart['timestamp'][0], round(case[6], 2)], [chart['meta']['regularMarketTime'], price]]
+            payload = {'chart': {'result': [chart]}}
             with self.subTest(symbol=symbol), patch('data_provider.requests.get') as get:
                 # Every request receives this payload. Only the requested symbol may use it.
                 get.return_value.json.return_value = payload
@@ -308,6 +310,19 @@ class ProvenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result['change'])
         self.assertIsNotNone(datetime.fromisoformat(result['as_of']).tzinfo)
         self.assertEqual(macro_quote(payload([10, 12]))['pct_change'], 20)
+
+    def test_macro_history_is_bounded_ordered_and_valid(self):
+        now = int(time.time()) - 60
+        times = [now - i * 86400 for i in reversed(range(65))]
+        prices = list(range(1, 66))
+        chart = {'timestamp': times, 'indicators': {'quote': [{'close': prices}]}}
+        payload = {'chart': {'result': [chart]}}
+        self.assertEqual(macro_quote(payload)['history'], [[t, p] for t, p in zip(times, prices)][-60:])
+        prices[-4] = None
+        times[-2] = times[-3]
+        history = macro_quote(payload)['history']
+        self.assertEqual(len(history), 58)
+        self.assertEqual(history[-2:], [[now - 2 * 86400, 63], [now, 65]])
 
     def test_official_chip_parsing_units_dates_and_warrant_exclusion(self):
         date = datetime.now(timezone(timedelta(hours=8))).strftime('%Y%m%d')

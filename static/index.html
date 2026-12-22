@@ -8,25 +8,25 @@
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
-<link rel="stylesheet" href="/static/base.css?v=20261217">
-<link rel="stylesheet" href="/static/dashboard.css?v=20261217">
-<link rel="stylesheet" href="/static/market.css?v=20261217">
-<link rel="stylesheet" href="/static/workspace.css?v=20261217">
-<script defer src="/static/websocket-client.js?v=20261217"></script>
-<script defer src="/static/workspace.js?v=20261217"></script>
-<script defer src="/static/core.js?v=20261217"></script>
-<script defer src="/static/account.js?v=20261217"></script>
-<script defer src="/static/watchlist.js?v=20261217"></script>
-<script defer src="/static/overview.js?v=20261217"></script>
-<script defer src="/static/analysis.js?v=20261217"></script>
-<script defer src="/static/charts.js?v=20261217"></script>
-<script defer src="/static/backtest.js?v=20261217"></script>
-<script defer src="/static/news.js?v=20261217"></script>
-<script defer src="/static/screener.js?v=20261217"></script>
-<script defer src="/static/insights.js?v=20261217"></script>
-<script defer src="/static/fundamentals.js?v=20261217"></script>
-<script defer src="/static/chat.js?v=20261217"></script>
-<script defer src="/static/app.js?v=20261217"></script>
+<link rel="stylesheet" href="/static/base.css?v=20261222">
+<link rel="stylesheet" href="/static/dashboard.css?v=20261222">
+<link rel="stylesheet" href="/static/market.css?v=20261222">
+<link rel="stylesheet" href="/static/workspace.css?v=20261222">
+<script defer src="/static/websocket-client.js?v=20261222"></script>
+<script defer src="/static/workspace.js?v=20261222"></script>
+<script defer src="/static/core.js?v=20261222"></script>
+<script defer src="/static/account.js?v=20261222"></script>
+<script defer src="/static/watchlist.js?v=20261222"></script>
+<script defer src="/static/overview.js?v=20261222"></script>
+<script defer src="/static/analysis.js?v=20261222"></script>
+<script defer src="/static/charts.js?v=20261222"></script>
+<script defer src="/static/backtest.js?v=20261222"></script>
+<script defer src="/static/news.js?v=20261222"></script>
+<script defer src="/static/screener.js?v=20261222"></script>
+<script defer src="/static/insights.js?v=20261222"></script>
+<script defer src="/static/fundamentals.js?v=20261222"></script>
+<script defer src="/static/chat.js?v=20261222"></script>
+<script defer src="/static/app.js?v=20261222"></script>
 <script async fetchpriority="low" src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
 </head>
 <body>
@@ -61,20 +61,19 @@
   </nav>
   <div class="hero">
     <div class="hero-content">
-      <div class="badge-pill hero-elem">MARKET INTELLIGENCE / 台股研究</div>
       <h1 class="hero-title hero-elem">從市場脈動，<br><span class="text-gradient">開始你的研究。</span></h1>
       <p class="hero-desc hero-elem">把市場指標、產業表現與新聞放在一起閱讀。透過 AI 摘要與策略回測，檢視你的觀察與假設；保留資料來源，也保留自己的判斷。</p>
-      <div class="hero-actions hero-elem"><button class="btn-analyze hero-btn-main" onclick="startJourney()" id="hero-main-btn">返回市場總覽 →</button></div>
-      <p class="home-market-caption hero-elem" style="margin-top:20px;font-size:12px;line-height:1.8;color:#afbdd0">各來源更新時間不同；資料與 AI 分析不構成投資建議。</p>
+      <div class="hero-actions hero-elem"><button class="btn-analyze hero-btn-main" onclick="startJourney()" id="hero-main-btn">返回市場總覽</button></div>
+      <p class="home-market-caption hero-elem" style="margin-top:20px;font-size:12px;line-height:1.8;color:var(--slate-400)">各來源更新時間不同；資料與 AI 分析不構成投資建議。</p>
     </div>
   </div>
   <div class="scroll-section" id="features">
-    <div style="margin-bottom:32px"><div class="badge-pill">RESEARCH TOOLS / 研究工具</div><h2 class="feature-title">一份觀察，<br><span class="text-gradient">從不同角度驗證。</span></h2></div>
+    <div style="margin-bottom:32px"><h2 class="feature-title">一份觀察，<br><span class="text-gradient">從不同角度驗證。</span></h2></div>
     <div class="landing-feature-grid">
       <section class="feature-card"><div class="landing-feature-head"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-data"></use></svg><h3>市場總覽與焦點</h3></div><p>閱讀市場指標、產業表現與新聞關注前五名，檢視各來源的交易日期。成交量通知由每個帳號分別設定。</p></section>
       <section class="feature-card"><div class="landing-feature-head"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-focus"></use></svg><h3>個股資料與籌碼</h3></div><p>從日線、技術指標與官方法人資料交叉觀察個股。來源暫缺時明確標示，避免把未知值當成零。</p></section>
       <section class="feature-card"><div class="landing-feature-head"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-network"></use></svg><h3>新聞與 AI 關聯</h3></div><p>先讀新聞，再按需產生 AI 摘要；也可探索產業供應鏈與關聯股票，作為後續研究的起點。</p></section>
-      <section class="feature-card"><div class="landing-feature-head"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-cycle"></use></svg><h3>策略假設與回測</h3></div><p>用 MA20 與 RSI 策略檢查歷史表現，同時考慮手續費與交易成本。回測結果不代表未來報酬。</p></section>
+      <section class="feature-card"><div class="landing-feature-head"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-cycle"></use></svg><h3>策略假設與回測</h3></div><p>用 20 日均線與相對強弱指標策略檢查歷史表現，同時考慮手續費與交易成本。回測結果不代表未來報酬。</p></section>
     </div>
   </div>
   <div class="scroll-section landing-end"><h2>帶著問題，<br><span class="text-gradient">回到資料裡找線索。</span></h2></div>
@@ -151,7 +150,7 @@
       <!-- ========== PAGE: Home ========== -->
       <div class="page active" id="page-war">
         <header class="home-intro">
-          <div><p class="home-kicker">MARKET INTELLIGENCE <span>/ 台股研究</span></p><h2>先看市場，再追焦點。</h2><p class="sub">市場脈動、產業與新聞，放在一起閱讀。</p></div>
+          <div><h2>市場總覽</h2><p class="sub">市場脈動、產業與新聞，放在一起閱讀。</p></div>
           <div class="quick-search"><label class="home-search-label" for="quick-search-input">查詢股票代號</label><div class="home-search-field"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-search"></use></svg><input class="input" id="quick-search-input" aria-label="快速查詢股票代號" placeholder="2330 / 0050 / 6488.TWO" onkeydown="if(event.key==='Enter')quickSearch()"></div><p class="home-search-hint"><kbd>Enter</kbd> 開啟個股工作台；資料按需載入</p></div>
         </header>
         <section id="rankings-bar">
@@ -164,7 +163,7 @@
           <section class="card"><div class="card-header"><span class="section-label"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-focus"></use></svg>新聞關注前 5 檔</span></div><div class="card-body" id="home-trending" aria-live="polite"><p class="home-empty">正在讀取近期新聞提及…</p></div></section>
         </div>
         <section class="card home-ai-card">
-          <div class="card-header"><div><span class="home-ai-eyebrow">AI RESEARCH NOTE / 按需產生</span><h3 class="home-ai-title">AI 市場摘要</h3></div><button class="btn-analyze" id="btn-war" onclick="fetchWarData()">產生 AI 摘要</button></div>
+          <div class="card-header"><div><h3 class="home-ai-title">AI 市場摘要</h3></div><button class="btn-analyze" id="btn-war" onclick="fetchWarData()">產生 AI 摘要</button></div>
           <div class="card-body" id="war-ai-summary" aria-live="polite"><p class="home-empty">從近期新聞整理市場觀察。按下按鈕後顯示前三段內容，完整 AI 原文可展開閱讀。</p></div>
         </section>
         <div class="home-section-heading"><h3 class="home-section-title"><span class="home-section-index" aria-hidden="true">03</span>持續追蹤</h3></div>
@@ -202,7 +201,7 @@
         <div class="page-header">
           <div><h2>全市場技術分析</h2><p class="sub">熱門權值股技術指標融合與 K 線型態；此頁為全市場工具。</p></div>
           <label for="analysis-mode">分析模式</label>
-          <select id="analysis-mode" style="padding:8px;background:#182235;color:white;border-radius:6px">
+          <select id="analysis-mode" style="padding:8px;background:var(--raised);color:white;border-radius:6px">
             <option value="quick">快速技術分析</option>
             <option value="deep">深度 AI 分析（較慢）</option>
           </select>
@@ -254,7 +253,7 @@
         </div>
         <div class="card" style="margin-bottom:0">
           <div class="card-header" id="kline-chart-title">請輸入股票代號以載入圖表</div>
-          <div id="kline-chart" style="width:100%;height:500px;background:rgba(15,23,42,0.3)"></div>
+          <div id="kline-chart" style="width:100%;height:500px;background:var(--panel-30)"></div>
         </div>
         <div id="kline-signals" style="margin-top:16px"></div>
 
@@ -273,7 +272,7 @@
               </div>
             </div>
             <div class="card" style="margin-bottom:0">
-              <div class="card-header">🏦 法人籌碼動向 (外資與投信)</div>
+              <div class="card-header">法人籌碼動向 (外資與投信)</div>
               <div class="card-body">
                 <div id="chip-content" style="font-size:14px; color:var(--slate-300); line-height:1.6">
                   <span style="color:var(--slate-500)">讀取中...</span>
@@ -287,7 +286,7 @@
       <!-- ========== PAGE: Backtest ========== -->
       <div class="page" id="page-backtest">
         <div class="page-header">
-          <div><h2>策略回測</h2><p class="sub">MA20 交叉策略 × RSI 過濾 × 回測模擬</p></div>
+          <div><h2>策略回測</h2><p class="sub">20 日均線交叉策略與相對強弱指標回測</p></div>
         </div>
         <div class="card">
           <div class="card-header">回測參數設定</div>
@@ -315,15 +314,15 @@
             <p style="font-size:11px;color:var(--slate-400);margin-top:10px">以百分比輸入，例如 0.1425 代表 0.1425%。一般股票賣出稅率 0.3%；股票型 ETF 通常 0.1%，其他商品請依實際規則調整。</p>
           </div>
         </div>
-        <div class="card" style="border:1px dashed var(--glass-border);background:rgba(15,23,42,0.3)">
+        <div class="card" style="border:1px dashed var(--glass-border);background:var(--panel-30)">
           <div class="card-header">策略說明</div>
           <div class="card-body" style="font-size:13px;color:var(--slate-400);line-height:1.8">
-            <strong style="color:#fff">MA20 交叉 + RSI 過濾策略</strong><br>
-            • <span style="color:var(--green-400)">買入條件</span>：收盤價突破 MA20 且 RSI &lt; 70 → 全額進場<br>
-            • <span style="color:var(--red-400)">賣出條件</span>：收盤價跌破 MA20 或 RSI &gt; 75 → 全數出場<br>
-            • 初始資金：NT$100,000；整數股、無融資或放空；t 日收盤訊號僅於下一交易日開盤模擬成交。<br>
-            • 預設成本為普通股示例：手續費 0.1425%（最低 NT$20）、賣出稅 0.3%；金額以 NT$1 四捨五入。<br>
-            • Buy &amp; Hold 同窗首日開盤買入、末日收盤估值；回測不含股利與實際滑價，不構成投資建議。
+            <strong style="color:var(--paper)">MA20 交叉 + RSI 過濾策略</strong><br>
+            <span style="color:var(--green-400)">買入條件</span>：收盤價突破 MA20 且 RSI &lt; 70 → 全額進場<br>
+            <span style="color:var(--red-400)">賣出條件</span>：收盤價跌破 MA20 或 RSI &gt; 75 → 全數出場<br>
+            初始資金：NT$100,000；整數股、無融資或放空；t 日收盤訊號僅於下一交易日開盤模擬成交。<br>
+            預設成本為普通股示例：手續費 0.1425%（最低 NT$20）、賣出稅 0.3%；金額以 NT$1 四捨五入。<br>
+            Buy &amp; Hold 同窗首日開盤買入、末日收盤估值；回測不含股利與實際滑價，不構成投資建議。
           </div>
         </div>
         <div id="backtest-result"></div>
@@ -361,10 +360,10 @@
                   <thead><tr><th>區間</th><th>狀態</th><th>市場意義</th></tr></thead>
                   <tbody>
                     <tr style="color:var(--red-400)"><td>0-25</td><td>極度恐懼</td><td>風險情緒偏緊張，不預測反彈</td></tr>
-                    <tr style="color:#fbbf24"><td>26-45</td><td>恐懼</td><td>風險情緒偏保守</td></tr>
+                    <tr style="color:var(--gold)"><td>26-45</td><td>恐懼</td><td>風險情緒偏保守</td></tr>
                     <tr style="color:var(--slate-400)"><td>46-55</td><td>中立</td><td>多空拉鋸，等待表態</td></tr>
                     <tr style="color:var(--green-400)"><td>56-75</td><td>樂觀</td><td>風險情緒偏樂觀</td></tr>
-                    <tr style="color:#22c55e"><td>76-100</td><td>極度樂觀</td><td>風險情緒偏平靜，不代表應買賣</td></tr>
+                    <tr style="color:var(--green-500)"><td>76-100</td><td>極度樂觀</td><td>風險情緒偏平靜，不代表應買賣</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -381,7 +380,7 @@
             </div>
           </div>
         </div>
-        <h3 style="margin:24px 0 10px;font-size:16px;color:#fff;font-weight:700"> 近五則新聞情緒摘要</h3>
+        <h3 style="margin:24px 0 10px;font-size:16px;color:var(--paper);font-weight:700"> 近五則新聞情緒摘要</h3>
         <div class="news-grid" id="sentiment-news-grid"></div>
       </div>
 
@@ -402,12 +401,12 @@
           <details class="valuation-details"><summary>同產業樣本與估值方法</summary><div id="valuation-peer-source">尚未載入資料。</div></details>
         </div></section>
         <section class="card"><div class="card-header">未來 12 個月・手動情境</div><div class="card-body">
-          <p class="workspace-note">輸入自己的獲利與倍數假設；不預填預測、不代表法人共識或到價機率。情境價格 = 預估 EPS × 假設 P/E。</p>
+          <p class="workspace-note">輸入自己的獲利與倍數假設；不預填預測、不代表法人共識或到價機率。情境價格 = 預估每股盈餘 × 假設本益比。</p>
           <p id="valuation-horizon" class="workspace-note">NTM 獲利期間與價格觀察終點將在載入資料後顯示。</p>
           <form id="valuation-scenario-form" onsubmit="submitValuationScenarios(event)"><div class="valuation-scenarios">
-            <fieldset><legend>悲觀情境</legend><label>預估 NTM EPS（元）<input id="valuation-bear-eps" class="input" type="number" min="0.0001" max="1000000" step="any" required inputmode="decimal"></label><label>假設情境 P/E<input id="valuation-bear-pe" class="input" type="number" min="0.0001" max="10000" step="any" required inputmode="decimal"></label></fieldset>
-            <fieldset><legend>基準情境</legend><label>預估 NTM EPS（元）<input id="valuation-base-eps" class="input" type="number" min="0.0001" max="1000000" step="any" required inputmode="decimal"></label><label>假設情境 P/E<input id="valuation-base-pe" class="input" type="number" min="0.0001" max="10000" step="any" required inputmode="decimal"></label></fieldset>
-            <fieldset><legend>樂觀情境</legend><label>預估 NTM EPS（元）<input id="valuation-bull-eps" class="input" type="number" min="0.0001" max="1000000" step="any" required inputmode="decimal"></label><label>假設情境 P/E<input id="valuation-bull-pe" class="input" type="number" min="0.0001" max="10000" step="any" required inputmode="decimal"></label></fieldset>
+            <fieldset><legend>悲觀情境</legend><label>預估未來 12 個月每股盈餘（元）<input id="valuation-bear-eps" class="input" type="number" min="0.0001" max="1000000" step="any" required inputmode="decimal"></label><label>假設情境 P/E<input id="valuation-bear-pe" class="input" type="number" min="0.0001" max="10000" step="any" required inputmode="decimal"></label></fieldset>
+            <fieldset><legend>基準情境</legend><label>預估未來 12 個月每股盈餘（元）<input id="valuation-base-eps" class="input" type="number" min="0.0001" max="1000000" step="any" required inputmode="decimal"></label><label>假設情境 P/E<input id="valuation-base-pe" class="input" type="number" min="0.0001" max="10000" step="any" required inputmode="decimal"></label></fieldset>
+            <fieldset><legend>樂觀情境</legend><label>預估未來 12 個月每股盈餘（元）<input id="valuation-bull-eps" class="input" type="number" min="0.0001" max="1000000" step="any" required inputmode="decimal"></label><label>假設情境 P/E<input id="valuation-bull-pe" class="input" type="number" min="0.0001" max="10000" step="any" required inputmode="decimal"></label></fieldset>
           </div><button class="btn-outline" id="btn-valuation-scenarios" type="submit">計算三種情境</button></form>
           <div id="valuation-scenario-result" class="valuation-result" aria-live="polite">等待手動輸入；尚未產生預測。</div>
           <p class="workspace-note">價格變動未含股利、稅費與成本；過期收盤價僅作有日期的比較參考。今日 Forward P/E = 現價 ÷ 基準 NTM EPS，與假設情境倍數分開。</p>
@@ -479,7 +478,7 @@
             <div class="input-group" style="margin-bottom:16px">
               <input class="input" id="screener-target-input" aria-label="關聯選股核心標的" placeholder="輸入代號名稱 (如: 2330 台積電)" onkeydown="if(event.key==='Enter')addScreenerTarget()">
               <button class="btn-outline" onclick="addScreenerTarget()" style="flex-shrink:0">加入</button>
-              <button class="btn-outline" onclick="importFromPortfolio()" style="flex-shrink:0;color:var(--blue-400);border-color:rgba(59,130,246,0.4)">從部位匯入</button>
+              <button class="btn-outline" onclick="importFromPortfolio()" style="flex-shrink:0;color:var(--blue-400);border-color:var(--info-35)">從部位匯入</button>
             </div>
             <div id="screener-target-list" style="display:flex;flex-wrap:wrap;gap:8px;min-height:30px">
               <span style="color:var(--slate-500);font-size:13px;line-height:30px">尚未設定目標標的...</span>
@@ -512,7 +511,7 @@
       <button aria-label="關閉登入視窗" class="btn-ghost" onclick="closeModal('auth-modal')" style="font-size:18px">✕</button>
     </div>
     <div class="card-body">
-      <div id="auth-error" style="color:var(--red-400);font-size:13px;margin-bottom:12px;display:none;background:rgba(239,68,68,0.08);padding:10px;border-radius:var(--radius-sm)"></div>
+      <div id="auth-error" style="color:var(--red-400);font-size:13px;margin-bottom:12px;display:none;background:var(--negative-10);padding:10px;border-radius:var(--radius-sm)"></div>
       <label class="auth-label" for="auth-email">電子郵件信箱</label>
       <input id="auth-email" aria-label="電子郵件信箱" class="input" type="email" placeholder="信箱" style="margin-bottom:12px">
       <label class="auth-label" id="auth-name-label" for="auth-name" hidden>註冊暱稱</label>

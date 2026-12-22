@@ -159,6 +159,13 @@ async function fetchHomeNews() {
   finally { homeNewsLoading = false; button.disabled = false; }
 }
 
+function industryMeter(value, rows) {
+  const peak = Math.max(...rows.map(row => Math.abs(homeFinite(row.average_change) ?? 0)));
+  if (value === null) return '';
+  const width = peak ? 100 * (Math.abs(value) / peak) : 0;
+  return `<span class="industry-meter" aria-hidden="true"><span class="${value < 0 ? 'loss' : 'gain'}" style="width:${width}%"></span></span>`;
+}
+
 async function fetchHomeOverview() {
   if (homeOverviewLoading) return;
   homeOverviewLoading = true;
@@ -171,7 +178,7 @@ async function fetchHomeOverview() {
     if (!['success', 'partial'].includes(result.status)) { industryBox.textContent = result.message || '產業行情暫時無法取得。'; trendingBox.textContent = '新聞關注資料暫時無法取得。'; return; }
     const data = result.data || {}, industries = data.industries || {}, trending = data.trending || {};
     const industryRows = (Array.isArray(industries.items) ? industries.items : []).filter(item => homeFinite(item.average_change) !== null).slice().sort((a, b) => Number(b.average_change) - Number(a.average_change)).slice(0, 5);
-    industryBox.innerHTML = industryRows.length ? `<ol class="home-rank-list">${industryRows.map((item, index) => { const value = Number(item.average_change); return `<li class="home-rank-row"><span class="home-rank-number">${index + 1}</span><div><div class="home-rank-title">${escapeRoutingText(item.industry)}</div><div class="home-rank-note">上漲 ${escapeRoutingText(item.advancers ?? '未提供')} / 樣本 ${escapeRoutingText(item.company_count ?? '未提供')}</div></div><span class="home-rank-value" style="color:${value >= 0 ? 'var(--red-400)' : 'var(--green-400)'}">${value >= 0 ? '+' : ''}${value.toFixed(2)}%</span></li>`; }).join('')}</ol>` : '<p class="home-empty">目前沒有可用的產業行情。</p>';
+    industryBox.innerHTML = industryRows.length ? `<ol class="home-rank-list">${industryRows.map((item, index) => { const value = Number(item.average_change); return `<li class="home-rank-row"><span class="home-rank-number">${index + 1}</span><div><div class="home-rank-title">${escapeRoutingText(item.industry)}</div><div class="home-rank-note">上漲 ${escapeRoutingText(item.advancers ?? '未提供')} / 樣本 ${escapeRoutingText(item.company_count ?? '未提供')}</div>${industryMeter(value, industryRows)}</div><span class="home-rank-value" style="color:${value > 0 ? 'var(--red-400)' : value < 0 ? 'var(--green-400)' : 'var(--ink)'}">${value > 0 ? '+' : ''}${value.toFixed(2)}%</span></li>`; }).join('')}</ol>` : '<p class="home-empty">目前沒有可用的產業行情。</p>';
     const coverage = industries.coverage || {};
     const excluded = (coverage.excluded_markets || []).length ? `部分市場未納入：${coverage.excluded_markets.join('、')}。` : '';
     appendHomeProvenance(industryBox,
