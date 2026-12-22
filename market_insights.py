@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
 import requests
 
+from daily_quotes import DailyQuotes, read_seed, valid_rows
 from news_crawler import NewsCrawler, RSS_SOURCES
 
 
@@ -734,7 +735,8 @@ def _consume_future_exception(future: Future) -> None:
 class MarketInsightsService:
     """Small TTL-cached facade around the three insight calculations."""
 
-    def __init__(self, names_seed=None) -> None:
+    def __init__(self, names_seed=None, *, quote_cache=None) -> None:
+        self.quote_cache = quote_cache
         self._names = None
         self._industry_seed = {}
         self._shares_seed = {}
@@ -1148,7 +1150,8 @@ class MarketInsightsService:
                     "ranking_method": "最近 72 小時有效新聞去重提及次數與跨來源權重"}
         errors = [key for key, value in (("industries", industries), ("trending", trending))
                   if not value["items"]]
-        return {"status": "partial" if errors or coverage["excluded_markets"] or
+        return {**({"_quote_snapshot": resources["_quote_snapshot"]} if "_quote_snapshot" in resources else {}),
+                "status": "partial" if errors or coverage["excluded_markets"] or
                 trending["unavailable_sources"] else "success",
                 "data": {"industries": industries, "trending": trending}, "unavailable": errors}
 
@@ -1183,15 +1186,23 @@ class MarketInsightsService:
         # Start a dated fallback as soon as both quotes finish, in parallel with
         # slower profile/news calls. Never extend the caller's total deadline.
         deadline = time.monotonic() + deadline_seconds
-        quotes = {"twse_daily": self._twse_daily, "tpex_daily": self._tpex_daily}
-        futures = {k: SNAPSHOT_EXECUTOR.submit(fn) for k, fn in {**quotes, **loaders}.items()}
-        result = self._collect({k: futures.pop(k) for k in quotes}, deadline - time.monotonic())
-        listed = result["twse_daily"][1] or []
-        otc = result["tpex_daily"][1] or []
-        if listed and time.monotonic() < deadline:
-            day = _display_date(listed[0].get("Date"))
-            if day and (not otc or _display_date(otc[0].get("Date")) < day):
-                futures["report"] = SNAPSHOT_EXECUTOR.submit(self._tpex_for_session, day)
+        if self.quote_cache is not None:
+            futures = {k: SNAPSHOT_EXECUTOR.submit(fn) for k, fn in loaders.items()}
+            markets, meta = self.quote_cache.snapshot(deadline - time.monotonic())
+            result = {"_quote_snapshot": meta}
+            for key, market in (("twse_daily", "上市"), ("tpex_daily", "上櫃")):
+                rows = markets.get(market)
+                result[key] = (bool(rows), rows, not rows and time.monotonic() >= deadline)
+        else:
+            quotes = {"twse_daily": self._twse_daily, "tpex_daily": self._tpex_daily}
+            futures = {k: SNAPSHOT_EXECUTOR.submit(fn) for k, fn in {**quotes, **loaders}.items()}
+            result = self._collect({k: futures.pop(k) for k in quotes}, deadline - time.monotonic())
+            listed = result["twse_daily"][1] or []
+            otc = result["tpex_daily"][1] or []
+            if listed and time.monotonic() < deadline:
+                day = _display_date(listed[0].get("Date"))
+                if day and (not otc or _display_date(otc[0].get("Date")) < day):
+                    futures["report"] = SNAPSHOT_EXECUTOR.submit(self._tpex_for_session, day)
         # Wait only briefly for seeded profiles once all other data has arrived.
         # Running loaders can still fill the live cache for the next request.
         profiles = {key: futures.pop(key) for key, market in (
@@ -1508,6 +1519,18 @@ class MarketInsightsService:
         }
 
 
+def _load_daily_quotes():
+    # Use a new provider to force real revalidation, never stamp an old source
+    # cache entry as newly fetched. All public consumers share a single flight.
+    provider = MarketInsightsService()
+    result = provider._market_resources({}, 10)
+    listed, otc = result["twse_daily"][1], result["tpex_daily"][1]
+    if listed and otc and not valid_rows("上櫃", otc):
+        otc = provider._tpex_for_session(listed[0]["Date"])
+    return {"上市": listed, "上櫃": otc}
+
+
 market_insights = MarketInsightsService(
-    names_seed=json.loads(Path(__file__).with_name("stock_names_seed.json").read_text(encoding="utf8"))
+    names_seed=json.loads(Path(__file__).with_name("stock_names_seed.json").read_text(encoding="utf8")),
+    quote_cache=DailyQuotes(_load_daily_quotes, seed=read_seed()),
 )

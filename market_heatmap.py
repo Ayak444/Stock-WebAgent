@@ -229,15 +229,30 @@ def _build(service, period):
     if period != "1d":
         source += "、證交所 FMTQIK 交易日、歷史收盤行情（未還原權息）"
     return {"status": status, "data": {
+        **({"quote_snapshot": resources["_quote_snapshot"]} if "_quote_snapshot" in resources else {}),
         "period": period, "as_of": day, "base_date": base, "coverage": coverage,
         "source": source, "weight": "market_cap", "items": items,
     }}
 
 
 def heatmap(service, period: Period):
-    return service._cached("heatmap:" + period,
-                           lambda value: 60 if value["status"] == "success" else 15,
-                           lambda: _build(service, period))
+    cache = service.quote_cache
+
+    def lifetime(value):
+        if cache and not cache.matches(value["data"].get("quote_snapshot", {})):
+            return 0
+        return 60 if value["status"] == "success" else 15
+
+    if cache:
+        cache.read(0)
+    for _ in range(2):
+        result = service._cached("heatmap:" + period, lifetime, lambda: _build(service, period))
+        if not cache:
+            return result
+        meta = cache.metadata()
+        if result["data"]["quote_snapshot"]["revision"] == meta["revision"] and result["data"]["as_of"] == meta["as_of"]:
+            return {**result, "data": {**result["data"], "quote_snapshot": meta}}
+    raise TimeoutError("quote session changed during calculation")
 
 
 def warm_heatmap(service):

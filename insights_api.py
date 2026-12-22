@@ -15,7 +15,7 @@ router = APIRouter()
 overview_cache = OverviewCache(
     lambda: market_insights.overview(),
     bootstrap={"disk": load_disk, "build": load_build, "handoff": load_handoff},
-    persist=save_disk,
+    persist=save_disk, quote_cache=market_insights.quote_cache,
 )
 
 
@@ -23,12 +23,19 @@ overview_cache = OverviewCache(
 async def get_market_insights(cached_only: bool = False):
     """Return industry leaders and the five most-mentioned recent stocks."""
     if cached_only:
-        return overview_cache.cached_only() or Response(status_code=204)
+        snapshot = overview_cache.cached_only()
+        if snapshot is None:
+            return Response(status_code=204)
+        snapshot.pop("_quote_snapshot", None)
+        return snapshot
     result = await overview_cache.get()
     if result is None:
         return JSONResponse(status_code=503, content={
             "status": "unavailable", "message": "市場洞察暫時無法取得，請稍後重試。",
         })
+    meta = result.pop("_quote_snapshot", None)
+    if meta is not None:
+        result["data"]["quote_snapshot"] = meta
     return result
 
 

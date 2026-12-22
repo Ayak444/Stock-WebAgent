@@ -20,7 +20,8 @@ class OverviewCache:
     RETRY = 15
     MAX_AGE = 180
 
-    def __init__(self, loader, clock=time.monotonic, *, bootstrap=None, persist=None):
+    def __init__(self, loader, clock=time.monotonic, *, bootstrap=None, persist=None, quote_cache=None):
+        self._quotes = quote_cache
         self._persist = persist
         self._bootstrap = bootstrap or {}
         self._ready = None
@@ -77,9 +78,23 @@ class OverviewCache:
         if self._ready is not None and not self._ready.done():
             self._ready.set_result(None)
 
+    def _current(self):
+        if self._quotes is None or not self._result:
+            return True
+        meta = self._result.get("_quote_snapshot")
+        if meta is not None:
+            return self._quotes.matches(meta)
+        # Build and handoff records contain rankings, not live quote state.
+        current = self._quotes.metadata()
+        industry = self._result["data"]["industries"]
+        return (industry["as_of"] == current["as_of"] and len(current["counts"]) == 2
+                and all(source in industry["source"] for source in current["sources"].values()))
+
     def refresh_if_due(self, trigger="request"):
+        if self._quotes:
+            self._quotes.read(0)
         with self._lock:
-            if self._flight or self._clock() < self._next:
+            if self._flight or (self._clock() < self._next and self._current()):
                 return self._flight
             flight = self._flight = Future()
             self._ready = Future()
@@ -137,8 +152,9 @@ class OverviewCache:
         older = bool(day and day < self._session)
         # Never roll back a known session. A newer partial report supersedes the
         # previous day's complete one. Failed attempts never reset the age.
-        if older or (not complete and day <= self._session and self._result
-                     and self._result["status"] == "success" and now - self._saved < self._max_age):
+        keep_complete = (not complete and day <= self._session and self._result
+                         and self._result["status"] == "success" and now - self._saved < self._max_age)
+        if (older or keep_complete) and self._current():
             self._degradation = {
                 "reason": "older_session" if older else "partial",
                 "as_of": day, "excluded_markets": coverage["excluded_markets"],
@@ -157,7 +173,7 @@ class OverviewCache:
     def cached_only(self):
         with self._lock:
             age = self._clock() - self._saved
-            if self._result is None or age >= self._max_age:
+            if self._result is None or age >= self._max_age or not self._current():
                 return None
             state = "stale" if self._degradation else "refreshing" if self._flight else "fresh"
             snapshot = {
@@ -169,9 +185,24 @@ class OverviewCache:
                     "refreshing": self._flight is not None, "degradation": self._degradation,
                 },
             }
+            if self._quotes is not None and "_quote_snapshot" in snapshot:
+                # Bind metadata only to the exact rows used for this result.
+                current = self._quotes.metadata()
+                if current["as_of"] != snapshot["data"]["industries"]["as_of"] or (
+                        current["revision"] != snapshot["_quote_snapshot"]["revision"]):
+                    return None
+                snapshot["_quote_snapshot"] = current
         return deepcopy(snapshot)
 
     async def get(self):
+        # A session can roll over while a slow news fetch finishes.
+        for _ in range(2):
+            result = await self._get_once()
+            if result is not None or self._quotes is None:
+                return result
+        return None
+
+    async def _get_once(self):
         self.refresh_if_due()
         with self._lock:
             flight = self._ready if self._flight is not None else None
