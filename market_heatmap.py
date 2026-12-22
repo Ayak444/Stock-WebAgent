@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from functools import partial
 from typing import Literal
 
+import market_history
 from market_insights import (
     INDUSTRY_NAMES, TPEX_OTC_URL, TWSE_MI_INDEX_URL, _number, _quote_date,
     calculate_price_change,
@@ -208,8 +209,14 @@ def _build(service, period):
             details[market]["reason"] = "no_comparable_stocks"
             coverage["missing_history"].append(market)
 
+    # Count usable same-session issuers, excluding warrants and unclassified rows.
+    coverage["incomplete_markets"] = [
+        market for market, count in coverage["counts"].items()
+        if count < market_history.MIN_REPORT_ROWS
+    ]
     status = "success"
-    if coverage["excluded_markets"] or coverage["missing_history"] or not all(coverage["comparable_counts"].values()):
+    if (coverage["excluded_markets"] or coverage["missing_history"] or coverage["incomplete_markets"]
+            or not all(coverage["comparable_counts"].values())):
         status = "partial"
     if not any(item["change_pct"] is not None and item["market_cap"] for item in items):
         status = "unavailable"

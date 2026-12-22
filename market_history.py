@@ -13,6 +13,7 @@ from market_insights import (
     TPEX_DAILY_URL, TPEX_OTC_URL, TWSE_DAILY_URL, TWSE_MI_INDEX_URL, _quote_date, parse_tpex_otc, parse_twse_mi_index,
 )
 
+MIN_REPORT_ROWS = 500
 SEED_FILE = Path(__file__).with_name("market_history_seed.json.gz")
 DISK = SEED_FILE.parent / "build" / "heatmap-history"
 SESSIONS_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json&date={:%Y%m%d}"
@@ -38,8 +39,8 @@ def parse_report(market, day, payload):
         raise ValueError("wrong session")
     closes = {row["Code"]: row["ClosingPrice"] for row in rows
               if re.fullmatch(r"[0-9]{4,6}", row["Code"])}
-    if not closes:
-        raise ValueError("empty session")
+    if len(closes) < MIN_REPORT_ROWS:
+        raise ValueError("incomplete session")
     return closes
 
 
@@ -94,7 +95,7 @@ def _valid(record, market, day, sources):
             or record.get("day") != day or record.get("source") not in sources):
         return False
     prices = record.get("closes")
-    return (isinstance(prices, dict) and 500 <= len(prices) <= 10000
+    return (isinstance(prices, dict) and MIN_REPORT_ROWS <= len(prices) <= 10000
             and all(re.fullmatch(r"[0-9]{4,6}", code)
                     and type(value) in (int, float) and 0 < value < 1e10
                     for code, value in prices.items()))
@@ -149,7 +150,7 @@ def save_local(record):
 
 
 def store_daily(service, market, day, rows):
-    if len(rows) < 500 or any(row["Date"] != day for row in rows):
+    if len(rows) < MIN_REPORT_ROWS or any(row["Date"] != day for row in rows):
         return
 
     def save():
