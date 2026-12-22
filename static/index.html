@@ -5,16 +5,27 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="description" content="股金往來 — 台股日線、策略回測、新聞摘要與可降級的 AI 分析；資料與分析不構成投資建議">
 <title>市場總覽 - 股金往來</title>
+<link rel="manifest" href="/static/market.webmanifest">
+<link rel="apple-touch-icon" href="/static/market-192.png">
+<meta name="theme-color" content="#091422">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<style>
+/* Hallmark · shape: app screen · genre: dashboard · theme: custom
+ * paper: oklch(19% 0.03 250) · accent: oklch(84% 0.11 220) · display: Inter · body: Inter
+ * nav: sidebar · signature: market comparison · states: loading, active, disabled
+ * axes: navy/system/cyan · posture: analytical · contrast: pass · v2.0.0 */
+html,body { overflow-x:clip }
+.quick-nav button:focus-visible { outline:2px solid var(--accent); outline-offset:-3px }
+</style>
 <link rel="stylesheet" href="/static/base.css?v=20261222">
 <link rel="stylesheet" href="/static/dashboard.css?v=20261222">
 <link rel="stylesheet" href="/static/market.css?v=20261222">
-<link rel="stylesheet" href="/static/workspace.css?v=20261222">
+<link rel="stylesheet" href="/static/workspace.css?v=20261223">
 <script defer src="/static/websocket-client.js?v=20261222"></script>
 <script defer src="/static/workspace.js?v=20261222"></script>
-<script defer src="/static/core.js?v=20261222"></script>
+<script defer src="/static/core.js?v=20261223"></script>
 <script defer src="/static/account.js?v=20261222"></script>
 <script defer src="/static/watchlist.js?v=20261222"></script>
 <script defer src="/static/overview.js?v=20261222"></script>
@@ -26,6 +37,7 @@
 <script defer src="/static/insights.js?v=20261222"></script>
 <script defer src="/static/fundamentals.js?v=20261222"></script>
 <script defer src="/static/chat.js?v=20261222"></script>
+<script defer src="/static/market-tools.js?v=20261223"></script>
 <script defer src="/static/app.js?v=20261222"></script>
 <script async fetchpriority="low" src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
 </head>
@@ -47,6 +59,9 @@
     <symbol id="icon-calendar" viewBox="0 0 24 24"><path d="M4 5h16v16H4Z M4 10h16 M8 3v4 M16 3v4 M8 14h2 M14 14h2 M8 17h2"/></symbol>
     <symbol id="icon-message" viewBox="0 0 24 24"><path d="M3 4h18v13H9l-5 4v-4H3Z M7 8h10 M7 12h7"/></symbol>
     <symbol id="icon-menu" viewBox="0 0 24 24"><path d="M4 6h16 M4 12h16 M4 18h16"/></symbol>
+    <symbol id="icon-heatmap" viewBox="0 0 24 24"><path d="M3 4h18v16H3Z M12 4v16 M12 13h9 M17 13v7"/></symbol>
+    <symbol id="icon-watchlist" viewBox="0 0 24 24"><path d="M5 3h14v18l-7-5-7 5Z M9 9h6 M12 6v6"/></symbol>
+    <symbol id="icon-compare" viewBox="0 0 24 24"><path d="M3 17 9 9l5 3 7-8 M3 10l6 5 5 2 7-5 M3 21h18"/></symbol>
   </defs>
 </svg>
 
@@ -89,6 +104,9 @@
     <nav class="sidebar-nav" id="nav">
       <div class="nav-section">市場總覽</div>
       <button class="nav-btn active" data-page="war"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-home"></use></svg></span>市場總覽</button>
+      <button class="nav-btn" data-page="heatmap"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-heatmap"></use></svg></span>市場熱力圖</button>
+      <button class="nav-btn" data-page="watchlist"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-watchlist"></use></svg></span>自選股看板</button>
+      <button class="nav-btn" data-page="compare"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-compare"></use></svg></span>多股比較</button>
       <button class="nav-btn" data-page="tech"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-data"></use></svg></span>全市場技術分析</button>
       <button class="nav-btn" data-page="news"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-news"></use></svg></span>全市場新聞圖譜</button>
       <button class="nav-btn" data-page="sentiment"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-radar"></use></svg></span>市場情緒雷達</button>
@@ -104,6 +122,7 @@
       <button class="nav-btn" data-page="volume-settings"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-bell"></use></svg></span>我的成交量通知</button>
     </nav>
     <div class="sidebar-footer">
+      <button class="nav-btn" id="market-install" hidden>安裝到主畫面</button>
       <button class="nav-btn" onclick="openAbout()">關於與功能介紹</button>
       <button class="nav-btn" onclick="checkHealth()"><span class="icon"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-cycle"></use></svg></span>測試系統連線</button>
     </div>
@@ -121,6 +140,14 @@
       <span class="status-item"><span class="status-dot" id="dot-ai" aria-hidden="true"></span><span id="ai-status-text">AI 待確認</span></span>
     </header>
 
+    <nav class="quick-nav" aria-label="常用工具">
+      <button data-route="war"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-home"></use></svg>總覽</button>
+      <button data-route="heatmap"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-heatmap"></use></svg>熱力圖</button>
+      <button data-route="watchlist"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-watchlist"></use></svg>自選股</button>
+      <button data-route="compare"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-compare"></use></svg>比較</button>
+      <button data-route="kline"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#icon-chart"></use></svg>K 線</button>
+    </nav>
+    <div id="offline-notice" role="status" hidden>目前離線，頁面資料暫停更新。<button class="btn-outline" id="market-retry">重新連線</button></div>
     <div class="content">
 
       <div class="page" id="page-volume-settings">
@@ -147,6 +174,74 @@
         </div>
       </div>
 
+      <datalist id="market-symbols"></datalist>
+      <div class="page market-tool" id="page-heatmap">
+        <div class="page-header">
+          <div><h2>市場熱力圖</h2><p class="sub">面積可依估計市值或成交金額切換，顏色代表漲跌幅。點選方塊查看個股。</p></div>
+          <button class="btn-outline" id="heat-refresh">更新行情</button>
+        </div>
+        <section id="heat-board" aria-label="市值分布">
+          <div class="tool-row heat-filters">
+            <label>市場<select id="heat-market"><option value="">全部市場</option><option>上市</option><option>上櫃</option></select></label>
+            <label>產業<select id="heat-industry"><option value="">全部產業</option></select></label>
+            <label>漲跌期間<select id="heat-period"><option value="1d">單日</option><option value="5d">近 5 日</option><option value="1m">近月</option><option value="ytd">今年以來</option></select></label>
+            <label>面積與排名<select id="heat-weight"><option value="market_cap">估計市值</option><option value="turnover">成交金額</option></select></label>
+            <label>顯示檔數<select id="heat-size"><option value="20">前 20 檔</option><option value="50" selected>前 50 檔</option><option value="100">前 100 檔</option></select></label>
+            <button id="heat-full" class="btn-outline" aria-pressed="false">全螢幕</button>
+          </div>
+          <div class="heat-caption">
+            <span id="heat-status" role="status"></span>
+            <div class="heat-scale" aria-label="綠跌紅漲"><span>−5%</span><span>−2%</span><span>−1%</span><span>0</span><span>+1%</span><span>+2%</span><span>+5%</span></div>
+          </div>
+          <div id="heat-map"></div>
+          <div id="heat-selection" aria-live="polite"></div>
+          <p class="tool-note" id="heat-source"></p>
+        </section>
+      </div>
+
+      <div class="page market-tool" id="page-watchlist">
+        <div class="page-header">
+          <div><h2>自選股看板</h2><p class="sub">群組只保存在這個瀏覽器，所有使用者共用。開啟看板時每 5 分鐘更新。</p></div>
+          <button class="btn-outline" id="watch-refresh">更新行情</button>
+        </div>
+        <div class="tool-row watch-controls">
+          <select aria-label="自選群組" id="watch-group"></select>
+          <button class="btn-outline" id="watch-new">新增群組</button>
+          <button class="btn-outline" id="watch-delete">刪除群組</button>
+          <form id="watch-form" class="tool-row">
+            <input class="input" id="watch-input" aria-label="加入自選股票" list="market-symbols" placeholder="代號或名稱" autocomplete="off" required>
+            <button class="btn-analyze" id="watch-add">加入自選</button>
+          </form>
+        </div>
+        <p class="tool-note" id="watch-status" role="status"></p>
+        <div id="watch-rows"></div>
+        <div class="tool-row watch-foot">
+          <p class="tool-note">收盤行情取自交易所，迷你走勢採 Yahoo Finance 最近 20 筆日線。日期分別標示。</p>
+          <button class="btn-outline" data-route="volume-settings">成交量通知設定</button>
+        </div>
+      </div>
+
+      <div class="page market-tool" id="page-compare">
+        <div class="page-header">
+          <div><h2>多股比較</h2><p class="sub">選擇 2 至 5 檔股票，以首個共同交易日收盤價為基準，比較累積漲跌幅。</p></div>
+          <button class="btn-outline" id="compare-refresh">更新日線</button>
+        </div>
+        <div class="tool-row">
+          <form id="compare-form" class="tool-row">
+            <input class="input" id="compare-input" aria-label="加入比較股票" list="market-symbols" placeholder="代號或名稱" autocomplete="off" required>
+            <button class="btn-analyze" id="compare-add">加入比較</button>
+          </form>
+          <select id="compare-period" aria-label="比較期間"><option value="20">近 20 日</option><option value="60" selected>近 60 日</option><option value="120">近 120 日</option></select>
+        </div>
+        <div class="tool-row" id="compare-legend"></div>
+        <div class="tool-panel">
+          <p id="compare-status" role="status"></p>
+          <div id="compare-chart"></div>
+          <p class="tool-note">Yahoo Finance 日線　·　共同交易日，未還原權息。最大回撤依區間內收盤價相對先前高點計算。</p>
+        </div>
+        <div id="compare-table"></div>
+      </div>
+
       <!-- ========== PAGE: Home ========== -->
       <div class="page active" id="page-war">
         <header class="home-intro">
@@ -156,6 +251,10 @@
         <section id="rankings-bar">
           <div class="home-section-heading"><h3 class="home-section-title"><span class="home-section-index" aria-hidden="true">01</span>市場指標</h3><button class="btn-outline" onclick="fetchRankings()">更新指標</button></div>
           <div id="rankings-content"><p class="home-empty">正在讀取市場指標…</p></div>
+        </section>
+        <section id="watch-home" aria-label="自選股摘要" hidden>
+          <div class="home-section-heading"><h3 class="home-section-title" id="watch-home-label">自選股</h3><button class="btn-outline" data-route="watchlist">查看自選股</button></div>
+          <div id="watch-home-quotes"></div>
         </section>
         <div class="home-section-heading"><h3 class="home-section-title"><span class="home-section-index" aria-hidden="true">02</span>產業與新聞焦點</h3><button class="btn-outline" id="btn-home-overview" onclick="fetchHomeOverview()">更新焦點</button></div>
         <div class="home-overview-grid">

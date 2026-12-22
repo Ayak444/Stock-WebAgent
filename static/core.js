@@ -121,6 +121,7 @@ async function apiCall(endpoint, method = 'GET', body = null, attempt = 0) {
 function showToast(message, type = 'info', duration = 4000) {
   const container = document.getElementById('toast-container');
   const icons = { success: '✅', error: '❌', warning: '⚠', info: 'ℹ' };
+  if (type === 'success') container.querySelector?.('.toast.success')?.remove();
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
   const body = document.createElement('span');
@@ -141,6 +142,7 @@ function showToast(message, type = 'info', duration = 4000) {
 // NAVIGATION
 // ============================
 const pageTitles = {
+  heatmap: '市場熱力圖', watchlist: '自選股看板', compare: '多股比較',
   war: '市場總覽', stress: '資產壓力測試', tech: '全市場技術分析',
   kline: '個股 K 線圖', backtest: '策略回測', news: '新聞知識圖譜',
   sentiment: '市場情緒雷達', insights: '市場洞察', screener: 'AI 關聯選股',
@@ -167,6 +169,7 @@ function navigateTo(pageName) {
   if (pageName === 'volume-settings') openNotificationSettings();
   renderWorkspace();
   document.querySelector('.content').scrollTop = 0;
+  if (typeof activateMarketPage === 'function') activateMarketPage(pageName);
   requestAnimationFrame(resizeWorkspaceCharts);
   // Close sidebar on mobile
   if (window.innerWidth <= 768) {
@@ -270,7 +273,6 @@ async function checkHealth() {
     if (!res.maiagent) dotAi.classList.add('err');
     document.getElementById('api-status-text').textContent = 'API 正常';
     document.getElementById('ai-status-text').textContent = res.maiagent ? 'AI 正常' : 'AI 暫缺';
-    showToast('系統連線正常', 'success');
   } else {
     dotApi.classList.add('err');
     dotAi.classList.add('err');

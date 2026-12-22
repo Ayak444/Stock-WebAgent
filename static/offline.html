@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>目前離線 · 股金往來</title>
+<meta name="description" content="股金往來暫時離線，恢復網路後可重新開啟市場總覽。">
+<style>
+/* Hallmark · shape: app screen · genre: dashboard · theme: custom
+ * paper: oklch(19% 0.03 250) · accent: oklch(84% 0.11 220) · display: system-ui · body: system-ui
+ * nav: recovery · signature: reconnect · states: offline
+ * axes: navy/system/cyan · posture: analytical · contrast: pass · v2.0.0 */
+html,body { overflow-x:clip }
+a:focus-visible { outline:2px solid var(--paper); outline-offset:4px }
+:root { --navy:#091422; --paper:#f0f6ff; --ink:#a3b8cc; --accent:#74d9fa }
+body { display:grid; place-items:center; margin:0; min-height:100dvh; background:var(--navy); color:var(--paper); font-family:system-ui,sans-serif }
+main { padding:24px; max-width:28rem }
+strong { color:var(--accent) }
+p { color:var(--ink); line-height:1.8 }
+a { display:inline-block; padding:12px 20px; margin-top:12px; border-radius:8px; background:var(--accent); color:var(--navy); text-decoration:none }
+</style>
+</head>
+<body>
+<main>
+  <strong>股金往來</strong>
+  <h1>目前離線</h1>
+  <p>網路連線中斷，暫時無法讀取市場行情。重新連線後，請再開啟市場總覽。</p>
+  <a href="/">重新連線</a>
+</main>
+</body>
+</html>
