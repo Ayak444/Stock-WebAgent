@@ -31,7 +31,7 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.clock = Mock(return_value=0)
 
-    async def test_render_lifespan_warms_without_waiting_and_stops_task(self):
+    async def test_render_lifespan_joins_overview_starts_warmup_and_stops_task(self):
         import main
         for marker in ({}, {"RENDER": "true"}, {"RENDER_GIT_COMMIT": "test"}):
             started = asyncio.Event()
@@ -44,9 +44,10 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     stopped.set()
 
-            cache = Mock(maintain=maintain)
+            cache = Mock(maintain=maintain, get=AsyncMock(return_value=None))
             with self.subTest(marker=marker), patch.dict(os.environ, marker, clear=True), \
                     patch.object(insights_api, "overview_cache", cache), \
+                    patch.object(main, "warm_heatmap", Mock()), \
                     patch.object(main, "get_async_provider", AsyncMock()), \
                     patch.object(main, "initialize_websocket_system", AsyncMock()), \
                     patch.object(main, "shutdown_websocket_system", AsyncMock()), \
@@ -56,7 +57,57 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
                 async with main.lifespan(main.app):
                     await asyncio.sleep(0)
                     self.assertEqual(started.is_set(), bool(marker))
+                    self.assertEqual(cache.get.await_count, int(bool(marker)))
                 self.assertEqual(stopped.is_set(), bool(marker))
+
+    async def test_render_startup_deadline_does_not_cancel_live_refresh(self):
+        import main
+        release = threading.Event()
+        loader = Mock(side_effect=lambda: report() if release.wait(3) else None)
+        cache = OverviewCache(loader, self.clock)
+        loop = asyncio.get_running_loop()
+        with patch.object(insights_api, "overview_cache", cache):
+            flight = cache.refresh_if_due("startup")
+            try:
+                await asyncio.wait_for(main._await_overview(loop.time() + .025), 1)
+                self.assertFalse(flight.done())
+            finally:
+                release.set()
+                await asyncio.wrap_future(flight)
+            self.assertEqual((await cache.get())["status"], "success")
+            loader.assert_called_once()
+        with patch.object(insights_api.overview_cache, "get", AsyncMock(side_effect=ValueError())) as read:
+            await main._await_overview(loop.time() - 1)
+            read.assert_not_called()
+            await main._await_overview(loop.time() + 1)
+            read.assert_awaited_once()
+
+    async def test_slow_heatmap_is_off_loop_and_does_not_overlap(self):
+        import main
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        threads = []
+
+        def warm(service):
+            threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(started.set)
+            release.wait(3)
+
+        with patch.object(main, "warm_heatmap", warm), patch.object(main, "HEATMAP_REFRESH_SECONDS", .01):
+            task = asyncio.create_task(main._maintain_heatmap())
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                await asyncio.sleep(.04)
+                self.assertEqual(len(threads), 1)
+                self.assertNotEqual(threads[0], threading.get_ident())
+                started.clear()
+                release.set()
+                await asyncio.wait_for(started.wait(), 1)
+            finally:
+                release.set()
+                await main._stop_market_warmup(task)
+            self.assertTrue(task.cancelled())
 
     async def test_cold_readers_share_warmup_despite_cancellation(self):
         release = threading.Event()
