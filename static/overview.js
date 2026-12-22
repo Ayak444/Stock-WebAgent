@@ -215,8 +215,9 @@ async function fetchHomeOverview() {
     const coverage = industries.coverage || {};
     const excluded = (coverage.excluded_markets || []).length ? `部分市場未納入：${coverage.excluded_markets.join('、')}。` : '';
     appendHomeProvenance(industryBox,
-      snapshotNotice ? snapshotNotice + excluded :
-        `交易日 ${homeDateLabel(industries.as_of)} · ${industries.market || '市場範圍未提供'}。${excluded}${notice}`,
+      snapshotNotice && result.data.quote_snapshot.as_of && result.data.quote_snapshot.state !== 'unavailable'
+        ? snapshotNotice + excluded :
+        `交易日 ${homeDateLabel(industries.as_of)} · ${industries.market || '市場範圍未提供'}。${excluded}${snapshotNotice || notice}`,
       `${industries.ranking_method || '計算方法未提供'}。來源：${industries.source || '未提供'}。來源日期：${Object.entries(coverage.market_dates || {}).map(([market, date]) => `${market} ${homeDateLabel(date)}`).join('、') || '未提供'}。${excluded}`);
     const stockRows = (Array.isArray(trending.items) ? trending.items : []).slice(0, 5);
     trendingBox.innerHTML = stockRows.length ? `<ol class="home-rank-list">${stockRows.map((item, index) => `<li class="home-rank-row"><span class="home-rank-number">${index + 1}</span><div><div class="home-rank-title"><button type="button" class="home-stock-entry" data-home-ticker="${escapeRoutingText(item.ticker)}">${escapeRoutingText(item.ticker)} ${escapeRoutingText(item.name)}</button></div><div class="home-rank-note">${escapeRoutingText(item.latest_headline || '未提供相關標題')}</div></div><span class="home-rank-value">${escapeRoutingText(item.mention_count ?? '—')} 則</span></li>`).join('')}</ol>` : '<p class="home-empty">最近新聞沒有可辨識的個股提及。</p>';
