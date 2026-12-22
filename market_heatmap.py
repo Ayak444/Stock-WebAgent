@@ -16,9 +16,15 @@ MARKETS = (("上市", "TW", "twse_daily", "listed_companies"),
 
 def _sessions(service, target):
     report = service._fetch_json(SESSIONS_URL.format(target), timeout=3)
-    if report.get("stat") != "OK":
+    if not isinstance(report, dict) or report.get("stat") != "OK":
         raise ValueError("no trading calendar")
-    days = {date.fromisoformat(_quote_date(row[0])) for row in report["data"]}
+    rows = report.get("data")
+    if (not isinstance(rows, list) or not rows or len(rows) > 31
+            or any(not isinstance(row, list) or not row for row in rows)):
+        raise ValueError("malformed trading calendar")
+    days = {date.fromisoformat(_quote_date(row[0])) for row in rows}
+    if len(days) != len(rows):
+        raise ValueError("duplicate trading session")
     if any(day.replace(day=1) != target.replace(day=1) for day in days):
         raise ValueError("wrong session month")
     return sorted(day for day in days if day <= target)
