@@ -108,6 +108,60 @@ class BootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 204)
         loader.assert_not_called()
 
+    async def test_incompatible_import_and_early_wakeup_still_wait_for_live_quotes(self):
+        release = threading.Event()
+        live = snapshot()
+        live["data"]["industries"]["source"] = "臺灣證券交易所 MI_INDEX、證券櫃檯買賣中心 OpenAPI"
+        quotes = Mock()
+        quotes.metadata.return_value = {
+            "as_of": live["data"]["industries"]["as_of"], "counts": {"上市": 1378, "上櫃": 978},
+            "sources": {"上市": "臺灣證券交易所 MI_INDEX", "上櫃": "證券櫃檯買賣中心 OpenAPI"},
+        }
+        loader = Mock(side_effect=lambda: live if release.wait(4) else None)
+        cache = OverviewCache(loader, quote_cache=quotes)
+        flight = cache.refresh_if_due("startup")
+        with patch.object(insights_api, "overview_cache", cache), \
+                patch("insight_cache.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            try:
+                readers = [asyncio.create_task(insights_api.get_market_insights()) for _ in range(2)]
+                await asyncio.sleep(0)
+                cache._import_snapshot("handoff", snapshot)
+                self.assertEqual(cache._trigger, "handoff")
+                self.assertIsNone(cache.cached_only())
+                self.assertFalse(cache._ready.done())
+                # Simulate a signal sent just before the old ranking became incompatible.
+                cache._ready.set_result(None)
+                await asyncio.sleep(.025)
+                self.assertFalse(any(task.done() for task in readers))
+                readers[0].cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await readers[0]
+                self.assertFalse(flight.done())
+            finally:
+                release.set()
+                await asyncio.wrap_future(flight)
+            result = await asyncio.wait_for(readers[1], 1)
+            self.assertEqual(result["cache"]["trigger"], "startup")
+            self.assertEqual(result["data"], live["data"])
+            loader.assert_called_once()
+
+    async def test_incompatible_result_retry_uses_one_deadline_and_shields_live_refresh(self):
+        release = threading.Event()
+        cache = OverviewCache(lambda: snapshot() if release.wait(4) else None, quote_cache=Mock())
+        flight = cache.refresh_if_due("startup")
+        try:
+            with patch("insight_cache.SNAPSHOT_DEADLINE_SECONDS", -1.95), \
+                    patch.object(cache, "_get_once", wraps=cache._get_once) as attempt:
+                self.assertIsNone(await asyncio.wait_for(cache.get(), 1))
+                self.assertEqual(attempt.await_count, 2)
+                self.assertEqual(attempt.await_args_list[0], attempt.await_args_list[1])
+                self.assertFalse(flight.done())
+                self.assertFalse(cache._ready.cancelled())
+        finally:
+            release.set()
+            await asyncio.wrap_future(flight)
+
     async def test_import_releases_already_waiting_readers_then_live_wins(self):
         release = threading.Event()
         live = snapshot()

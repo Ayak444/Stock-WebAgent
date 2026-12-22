@@ -65,6 +65,36 @@ class DailyQuoteTests(unittest.TestCase):
                        {"markets": {**self.markets, "上櫃": []}}, {"sources": {}}):
             self.assertEqual(self.cache(None, seed={**self.seed, **change}).metadata()["state"], "unavailable")
 
+    def test_expired_seed_at_cold_start_can_only_bound_new_report_counts(self):
+        self.now = datetime(2026, 12, 23, 15, 1, tzinfo=daily.TAIPEI)
+        fresh = self.next_day("2026-12-23")
+        short = {**fresh, "上櫃": fresh["上櫃"][:800]}
+        cache = self.cache(Mock(side_effect=[short, fresh]), seed=self.seed)
+        self.assertEqual(cache.metadata()["counts"], {})
+        self.assertIsNone(cache.metadata()["fetched_at"])
+        self.assertEqual(self.settle(cache)["failed_markets"], ["上櫃"])
+        self.assertEqual(cache.read(), {"上市": fresh["上市"]})
+        self.assertIsNone(cache.metadata()["fetched_at"])
+        self.advance(15)
+        self.assertEqual(self.settle(cache)["state"], "live")
+        self.assertEqual(cache.read(), fresh)
+
+        # A malformed seed must not set a rejection threshold for future trading days.
+        for change in ({"sources": {**self.seed["sources"], "上櫃": "unknown"}},
+                       {"as_of": "2026-12-21"}, {"counts": {"上市": 1378, "上櫃": 978.0}},
+                       {"fetched_at": "2026-12-22T13:29:59+08:00"},
+                       {"fetched_at": "2026-12-23T15:00:00+08:00"}):
+            with self.subTest(change=change):
+                cache = self.cache(None, seed={**self.seed, **change})
+                self.assertEqual(cache._last_complete_counts, {})
+                self.assertEqual(cache.metadata()["counts"], {})
+
+        for age in (14, 15):
+            self.now = datetime(2026, 12, 22, 16, tzinfo=daily.TAIPEI) + timedelta(days=age)
+            cache = self.cache(None, seed=self.seed)
+            self.assertEqual(cache._last_complete_counts, self.seed["counts"] if age == 14 else {})
+            self.assertEqual(cache.metadata()["counts"], {})
+
     def test_expired_readers_return_immediately_and_share_one_revalidation(self):
         started, release = threading.Event(), threading.Event()
 
