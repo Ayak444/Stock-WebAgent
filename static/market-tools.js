@@ -30,10 +30,12 @@ const activateMarketPage = (() => {
     if (pending.has(key)) return pending.get(key);
     const hit = cache.get(key);
     if (!force && hit && Date.now() < hit.expires) return hit.value;
+    if (force) cache.delete(key);
     const task = read().then(value => {
-      if (value) {
+      if (value && !value.unavailable) {
         if (cache.size >= 50) cache.delete(cache.keys().next().value);
-        cache.set(key, {expires: Date.now() + (value.partial ? 15000 : ttl), value});
+        const pendingUpdate = value.quote_snapshot && value.quote_snapshot.state !== 'live';
+        cache.set(key, {expires: Date.now() + (value.partial || pendingUpdate ? 15000 : ttl), value});
       }
       return value;
     }).catch(() => null).finally(() => pending.delete(key));
@@ -44,6 +46,9 @@ const activateMarketPage = (() => {
     return request(period, force, async () => {
       const result = await apiCall('/api/market-heatmap?period=' + period);
       const data = result?.data;
+      if (data?.quote_snapshot?.state === 'unavailable' && (!data.items?.length || result.status === 'unavailable')) {
+        return {unavailable:true, items:[], quote_snapshot:data.quote_snapshot};
+      }
       if (!['success', 'partial'].includes(result?.status) || !Array.isArray(data?.items) || data.period !== period) return null;
       const items = data.items.filter(row => valid(row?.ticker) && row.price > 0);
       if (!items.length) return null;
@@ -166,6 +171,8 @@ const activateMarketPage = (() => {
     const counts = Object.entries(currentMap.coverage?.counts || {}).map(([key, n]) => key + ' ' + n + ' 檔').join('、');
     const missing = stocks.filter(row => !Number.isFinite(row.change_pct)).length;
     if (missing) by('heat-status').textContent += '　' + missing + ' 檔缺漲跌基期';
+    const notice = quoteSnapshotNotice(currentMap.quote_snapshot);
+    if (notice) by('heat-status').append(element('small', notice, 'tool-note'));
     const note = weight === 'market_cap' ? '市值依股數與收盤價估算，缺股數者略過。' : '僅列有成交金額的股票。';
     by('heat-source').textContent = counts + '　·　未還原權息。' + note + ' 資料來源為' + (currentMap.source || 'TWSE / TPEx');
     map.replaceChildren();
@@ -187,8 +194,8 @@ const activateMarketPage = (() => {
     by('heat-status').textContent = '正在整理上市、上櫃行情…';
     const data = await market(by('heat-period').value, force);
     if (version !== heatVersion) return;
-    if (!data) {
-      by('heat-status').textContent = '這段期間的行情暫缺，請改選期間或更新行情。';
+    if (!data || data.unavailable) {
+      by('heat-status').textContent = quoteSnapshotNotice(data?.quote_snapshot) || '這段期間的行情暫缺，請改選期間或更新行情。';
       return;
     }
     currentMap = data;
@@ -315,6 +322,7 @@ const activateMarketPage = (() => {
     if (home) {
       if (!items.length) return;
       by('watch-home-label').textContent = group().name;
+      by('watch-home-notice').textContent = '';
       rows.textContent = '正在載入自選股行情…';
     } else {
       by('watch-group').replaceChildren(...state.groups.map((g,i) => new Option(g.name, String(i), false, i === state.index)));
@@ -329,9 +337,14 @@ const activateMarketPage = (() => {
     }
     const data = await market('1d', force);
     if (version !== watchVersion) return;
-    if (home) return rows.replaceChildren(...items.map(s => quoteCard(s, data)));
-    by('watch-status').textContent = items.length + ' / 20 檔　' +
-      (!data ? '交易所行情暫缺' : (data.partial ? '部分行情 · ' : '收盤 · ') + data.as_of);
+    const notice = quoteSnapshotNotice(data?.quote_snapshot);
+    if (home) {
+      by('watch-home-notice').textContent = notice;
+      return rows.replaceChildren(...items.map(s => quoteCard(s, data)));
+    }
+    const closingDay = data?.as_of ? '收盤 · ' + data.as_of : '';
+    const status = !data ? '交易所行情暫缺' : data.partial ? '部分行情 · ' + closingDay + '　' + notice : notice || closingDay;
+    by('watch-status').textContent = items.length + ' / 20 檔　' + status;
     const queue = items.map((s,i) => watchEntry(s, i, data));
     async function worker() {
       while (queue.length && version === watchVersion && !document.hidden && active === 'watchlist') {

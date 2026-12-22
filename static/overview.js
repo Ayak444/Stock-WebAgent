@@ -166,6 +166,29 @@ function industryMeter(value, rows) {
   return `<span class="industry-meter" aria-hidden="true"><span class="${value < 0 ? 'loss' : 'gain'}" style="width:${width}%"></span></span>`;
 }
 
+// Return plain text only. The latest fetch and the trading session can differ.
+function quoteSnapshotNotice(snapshot) {
+  if (!snapshot) return '';
+  const failed = Array.isArray(snapshot.failed_markets) ? snapshot.failed_markets.join('、') : '';
+  if (snapshot.state === 'live' && !failed) return '';
+  const issue = (failed || '行情') + '更新暫時異常';
+  if (snapshot.state === 'unavailable') return issue + '，暫無可用備援。';
+  let status;
+  if (snapshot.state === 'refreshing') status = failed ? issue + '，背景重試中' : '行情更新中';
+  else if (snapshot.state === 'seed' && !failed) status = '行情更新中';
+  else if (snapshot.state === 'fallback' || snapshot.state === 'seed') status = issue;
+  else return failed ? issue + '。' : '';
+  const stamp = homeDateLabel(snapshot.fetched_at);
+  const sources = Object.values(snapshot.sources || {}).filter(Boolean).join('、');
+  const origin = snapshot.state === 'seed' ? '預存備援' : '最近成功資料';
+  return [
+    status + '，採用' + origin,
+    (snapshot.as_of || '日期未提供') + ' 收盤',
+    stamp === '日期未提供' ? '取得時間未提供' : stamp + ' 取得',
+    (snapshot.state === 'fallback' ? '備援來源 ' : '') + (sources || '來源未提供')
+  ].join(' · ') + '。';
+}
+
 function overviewCacheNotice(cache) {
   if (!cache?.degradation) return '';
   const failed = cache.degradation;
@@ -183,7 +206,8 @@ async function fetchHomeOverview() {
   industryBox.textContent = '正在讀取產業行情…'; trendingBox.textContent = '正在讀取新聞關注資料…';
   try {
     const result = await apiCall('/api/market-insights');
-    if (!['success', 'partial'].includes(result.status)) { industryBox.textContent = result.message || '產業行情暫時無法取得。'; trendingBox.textContent = '新聞關注資料暫時無法取得。'; return; }
+    const snapshotNotice = quoteSnapshotNotice(result.data?.quote_snapshot);
+    if (!['success', 'partial'].includes(result.status)) { industryBox.textContent = snapshotNotice || result.message || '產業行情暫時無法取得。'; trendingBox.textContent = '新聞關注資料暫時無法取得。'; return; }
     const notice = overviewCacheNotice(result.cache);
     const data = result.data || {}, industries = data.industries || {}, trending = data.trending || {};
     const industryRows = (Array.isArray(industries.items) ? industries.items : []).filter(item => homeFinite(item.average_change) !== null).slice().sort((a, b) => Number(b.average_change) - Number(a.average_change)).slice(0, 5);
@@ -191,7 +215,8 @@ async function fetchHomeOverview() {
     const coverage = industries.coverage || {};
     const excluded = (coverage.excluded_markets || []).length ? `部分市場未納入：${coverage.excluded_markets.join('、')}。` : '';
     appendHomeProvenance(industryBox,
-      `交易日 ${homeDateLabel(industries.as_of)} · ${industries.market || '市場範圍未提供'}。${excluded}${notice}`,
+      snapshotNotice ? snapshotNotice + excluded :
+        `交易日 ${homeDateLabel(industries.as_of)} · ${industries.market || '市場範圍未提供'}。${excluded}${notice}`,
       `${industries.ranking_method || '計算方法未提供'}。來源：${industries.source || '未提供'}。來源日期：${Object.entries(coverage.market_dates || {}).map(([market, date]) => `${market} ${homeDateLabel(date)}`).join('、') || '未提供'}。${excluded}`);
     const stockRows = (Array.isArray(trending.items) ? trending.items : []).slice(0, 5);
     trendingBox.innerHTML = stockRows.length ? `<ol class="home-rank-list">${stockRows.map((item, index) => `<li class="home-rank-row"><span class="home-rank-number">${index + 1}</span><div><div class="home-rank-title"><button type="button" class="home-stock-entry" data-home-ticker="${escapeRoutingText(item.ticker)}">${escapeRoutingText(item.ticker)} ${escapeRoutingText(item.name)}</button></div><div class="home-rank-note">${escapeRoutingText(item.latest_headline || '未提供相關標題')}</div></div><span class="home-rank-value">${escapeRoutingText(item.mention_count ?? '—')} 則</span></li>`).join('')}</ol>` : '<p class="home-empty">最近新聞沒有可辨識的個股提及。</p>';

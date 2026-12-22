@@ -28,16 +28,16 @@ html,body { overflow-x:clip }
 <script defer src="/static/core.js?v=20261223"></script>
 <script defer src="/static/account.js?v=20261222"></script>
 <script defer src="/static/watchlist.js?v=20261222"></script>
-<script defer src="/static/overview.js?v=20261222"></script>
+<script defer src="/static/overview.js?v=20261225"></script>
 <script defer src="/static/analysis.js?v=20261222"></script>
 <script defer src="/static/charts.js?v=20261223"></script>
 <script defer src="/static/backtest.js?v=20261222"></script>
 <script defer src="/static/news.js?v=20261222"></script>
 <script defer src="/static/screener.js?v=20261222"></script>
-<script defer src="/static/insights.js?v=20261222"></script>
+<script defer src="/static/insights.js?v=20261225"></script>
 <script defer src="/static/fundamentals.js?v=20261222"></script>
 <script defer src="/static/chat.js?v=20261222"></script>
-<script defer src="/static/market-tools.js?v=20261224"></script>
+<script defer src="/static/market-tools.js?v=20261225"></script>
 <script defer src="/static/app.js?v=20261222"></script>
 <script async fetchpriority="low" src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
 </head>
@@ -255,6 +255,7 @@ html,body { overflow-x:clip }
         <section id="watch-home" aria-label="自選股摘要" hidden>
           <div class="home-section-heading"><h3 class="home-section-title" id="watch-home-label">自選股</h3><button class="btn-outline" data-route="watchlist">查看自選股</button></div>
           <div id="watch-home-quotes"></div>
+          <div id="watch-home-notice" class="tool-note" role="status"></div>
         </section>
         <div class="home-section-heading"><h3 class="home-section-title"><span class="home-section-index" aria-hidden="true">02</span>產業與新聞焦點</h3><button class="btn-outline" id="btn-home-overview" onclick="fetchHomeOverview()">更新焦點</button></div>
         <div class="home-overview-grid">

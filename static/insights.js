@@ -44,6 +44,14 @@ async function fetchMarketInsights(force = false) {
     industriesBox.innerHTML = `<span style="color:var(--red-400)">${escapeRoutingText(industries.error || '目前沒有可用的產業行情')}</span>`;
   }
 
+  const snapshotNotice = quoteSnapshotNotice(data.quote_snapshot);
+  if (snapshotNotice) {
+    const note = document.createElement('p');
+    note.className = 'tool-note';
+    note.style.color = 'var(--gold)';
+    note.textContent = snapshotNotice;
+    industriesBox.prepend(note);
+  }
   const trending = data.trending || {};
   const trendingItems = trending.items || [];
   if (trendingItems.length) {
