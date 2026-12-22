@@ -411,7 +411,16 @@ const activateMarketPage = (() => {
     read(dates.length - 1);
     plot.replaceChildren(svg, value);
   }
-  new ResizeObserver(drawComparison).observe(plot);
+  // Replacing the SVG changes the plot height. Only a width change requires
+  // another layout, and the write belongs in the next animation frame.
+  let plotWidth = 0;
+  let plotFrame = 0;
+  new ResizeObserver(() => {
+    if (plotWidth === plot.clientWidth) return;
+    plotWidth = plot.clientWidth;
+    cancelAnimationFrame(plotFrame);
+    if (plotWidth) plotFrame = requestAnimationFrame(drawComparison);
+  }).observe(plot);
   function metrics(symbol, prices, dates, index) {
     const series = dates.map(date => prices.get(date));
     let high = 0, drawdown = 0;
