@@ -14,14 +14,14 @@ SCRIPT = textwrap.dedent(WORKFLOW.split("python3 - <<'PY'\n", 1)[1]).rsplit("\nP
 NAMES = ("台灣加權", "費城半導體", "S&P 500", "VIX 恐慌", "台積電 ADR", "輝達", "日經 225", "韓國綜合")
 
 
-def response(status=200, **changes):
+def response(status=200, partial=False, **changes):
     row = dict(price=10, previous_close=10, change=0, pct_change=0, available=True,
                stale=False, session="close", as_of="2026-12-22T21:00:00+00:00",
                history=[[1797863400, 10], [1797973200, 10]])
     data = {name: row for name in NAMES}
     data[NAMES[0]] = {**row, **changes}
     reply = Mock(status=status)
-    reply.read.return_value = json.dumps(dict(status="success", data=data)).encode()
+    reply.read.return_value = json.dumps(dict(status="partial" if partial else "success", data=data)).encode()
     return reply
 
 
@@ -61,3 +61,17 @@ class MarketMonitorTests(unittest.TestCase):
         log = self.monitor([response(stale=True, session="intraday"), response(change=None),
                             response(history=[[1, 10]])], fails=True)
         self.assertEqual(log.count("valid=7/8"), 3)
+
+    def test_complete_stale_close_warns_once(self):
+        log = self.monitor([response(partial=True, stale=True)])
+        self.assertIn("valid=7/8", log)
+        self.assertIn("result=stale_close", log)
+        self.assertIn(NAMES[0], log)
+        self.assertEqual(log.count("::warning::"), 1)
+
+    def test_partial_stale_intraday_and_incomplete_closes_fail(self):
+        log = self.monitor([response(partial=True, stale=True, session="intraday"),
+                            response(partial=True, stale=True, change=None),
+                            response(partial=True, stale=True, history=[])], fails=True)
+        self.assertNotIn("::warning::", log)
+        self.assertEqual(log.count("result=incomplete"), 3)
