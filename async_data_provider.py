@@ -5,6 +5,7 @@
 """
 import asyncio
 import aiohttp
+import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List, Tuple
@@ -94,6 +95,17 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 }
 
+
+def _nikkei_page(timeout):
+    # The official index page rejects our aiohttp client. Keep this transport
+    # independent of shared async sessions and bound both connect and read.
+    with requests.Session() as client:
+        client.trust_env = False
+        response = client.get(NIKKEI, headers=HEADERS, timeout=timeout, allow_redirects=False)
+        if response.status_code == 200:
+            return response.content.decode("utf-8")
+
+
 class AsyncDataProvider:
     """
     異步數據提供者
@@ -122,12 +134,12 @@ class AsyncDataProvider:
     
     async def _get_json(self, url: str, timeout: float = 10):
         """Fetch JSON, except for the official Nikkei UTF-8 index page."""
-        await self._ensure_session()
         try:
+            if url == NIKKEI:
+                return await asyncio.wait_for(asyncio.to_thread(_nikkei_page, timeout), timeout)
+            await self._ensure_session()
             async with self.session.get(url, headers=HEADERS, timeout=timeout) as resp:
                 if resp.status == 200:
-                    if url == NIKKEI:
-                        return await resp.text(encoding='utf-8')
                     return await resp.json()
         except asyncio.TimeoutError:
             print(f"超時：{url}")
