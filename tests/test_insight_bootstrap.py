@@ -131,8 +131,23 @@ class BootstrapTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(cache.cached_only())
                 self.assertFalse(cache._ready.done())
                 # Simulate a signal sent just before the old ranking became incompatible.
-                cache._ready.set_result(None)
-                await asyncio.sleep(.025)
+                # Cancel only after both readers have moved past the completed
+                # ready signal and are waiting on the live flight. A fixed sleep
+                # races asyncio.wait_for on slower Windows event loops.
+                waiting = asyncio.Event()
+                readers_on_flight = set()
+                wrap = asyncio.wrap_future
+
+                def track_flight(signal, *args, **kwargs):
+                    if signal is flight:
+                        readers_on_flight.add(asyncio.current_task())
+                        if readers_on_flight.issuperset(readers):
+                            waiting.set()
+                    return wrap(signal, *args, **kwargs)
+
+                with patch.object(asyncio, "wrap_future", track_flight):
+                    cache._ready.set_result(None)
+                    await asyncio.wait_for(waiting.wait(), 1)
                 self.assertFalse(any(task.done() for task in readers))
                 readers[0].cancel()
                 with self.assertRaises(asyncio.CancelledError):
