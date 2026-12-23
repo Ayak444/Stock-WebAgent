@@ -99,6 +99,30 @@ class HistorySharingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RSSSharingTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('news_crawler._feed_cache', {}))
+        self.enterContext(patch('news_crawler._feed_flights', {}))
+
+    def test_success_expires_empty_retries_and_callers_get_independent_articles(self):
+        now = time.time()
+        futures = [Future() for _ in range(3)]
+        futures[0].set_result([])
+        futures[1].set_result([dict(title='first', published_ts=now - 5)])
+        futures[2].set_result([dict(title='replacement', published_ts=now - 5)])
+        with patch('news_crawler.NEWS_EXECUTOR.submit', side_effect=futures) as submit, \
+                patch('news_crawler.monotonic', return_value=10) as clock:
+            def read():
+                return NewsCrawler.fetch_all(['google_tw'])
+            self.assertEqual(read(), [])
+            result = read()
+            result[0]['title'] = 'edited'
+            clock.return_value = 309
+            self.assertEqual(read()[0]['title'], 'first')
+            self.assertEqual(submit.call_count, 2)
+            clock.return_value = 310
+            self.assertEqual(read()[0]['title'], 'replacement')
+            self.assertEqual(submit.call_count, 3)
+
     def test_overlapping_news_and_overview_keep_limits_order_and_independent_articles(self):
         # Interleave the two consumers deterministically at their wait boundary.
         future = Future()

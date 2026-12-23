@@ -33,11 +33,14 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_render_lifespan_joins_overview_starts_warmup_and_stops_task(self):
         import main
-        for marker in ({}, {"RENDER": "true"}, {"RENDER_GIT_COMMIT": "test"}):
+        for marker in ({}, {"RENDER": "true"}, {"RENDER_GIT_COMMIT": "test"}, {"RENDER_GIT_COMMIT": "timeout"}):
+            timeout = marker.get("RENDER_GIT_COMMIT") == "timeout"
+            order = []
             started = asyncio.Event()
             stopped = asyncio.Event()
 
             async def maintain():
+                order.append("overview")
                 started.set()
                 try:
                     await asyncio.Event().wait()
@@ -54,12 +57,16 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
                     workers.remove(name)
 
             async def macro(provider, ready):
-                ready.set()
+                order.append("macro")
+                if not timeout:
+                    ready.set()
                 await worker("macro")
 
             cache = Mock(maintain=maintain, get=AsyncMock(return_value=None))
             with self.subTest(marker=marker), patch.dict(os.environ, marker, clear=True), \
                     patch.object(insights_api, "overview_cache", cache), \
+                    patch.object(main, "MACRO_STARTUP_SECONDS", .05 if timeout else 1), \
+                    patch("static_assets.warm_home", side_effect=lambda board: order.append("gzip")), \
                     patch.object(main, "maintain_macro", macro), \
                     patch.object(main.us_market_calendar, "maintain", lambda: worker("calendar")), \
                     patch.object(main, "warm_heatmap", Mock()), \
@@ -73,6 +80,7 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     self.assertEqual(started.is_set(), bool(marker))
                     self.assertEqual(cache.get.await_count, int(bool(marker)))
+                    self.assertEqual(order, ["macro", "gzip", "overview"] if marker else [])
                     self.assertEqual(workers, {"macro", "calendar"} if marker else set())
                 self.assertEqual(stopped.is_set(), bool(marker))
                 self.assertFalse(workers)

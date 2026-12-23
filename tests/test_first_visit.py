@@ -84,6 +84,47 @@ class FirstVisit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider.get_macro_indices.await_count, 2)
         provider.get_macro_indices.assert_awaited_with(refresh=True)
 
+    async def test_partial_board_retry_schedule_and_api_status(self):
+        import main
+        partial = dict(self.board)
+        partial.pop("台灣加權")
+        provider = Mock(get_macro_indices=AsyncMock())
+        ready = asyncio.Event()
+        waits = []
+
+        async def pause(delay):
+            waits.append((delay, ready.is_set()))
+            if len(waits) == 4:
+                raise asyncio.CancelledError()
+
+        with patch.object(feeds, "is_stale", return_value=False), \
+                patch.object(main, "get_async_provider", AsyncMock(return_value=provider)):
+            for board, expected in [(partial, "partial"), (self.board, "success")]:
+                provider.get_macro_indices.return_value = board
+                self.assertEqual(await main.macro_data(), {"status": expected, "data": board})
+            provider.get_macro_indices.reset_mock()
+            boards = iter([partial, partial, partial, self.board])
+
+            def refresh(*, refresh):
+                self.assertTrue(refresh)
+                self.cache.set("macro_indices", next(boards))
+
+            provider.get_macro_indices.side_effect = refresh
+            with patch.object(feeds.asyncio, "sleep", side_effect=pause):
+                with self.assertRaises(asyncio.CancelledError):
+                    await feeds.maintain_macro(provider, ready)
+            self.assertEqual(waits, [(0.5, False), (2, False), (10, False), (36, True)])
+
+    def test_warm_home_reuses_gzip_only_for_matching_snapshot(self):
+        import static_assets as assets
+        assets.warm_home(self.board)
+        hits = assets._home_bytes.cache_info().hits
+        same = home_response(Headers({"accept-encoding": "gzip"}), self.board)
+        self.assertEqual(assets._home_bytes.cache_info().hits, hits + 1)
+        self.board["台灣加權"]["price"] = 101
+        changed = home_response(Headers({"accept-encoding": "gzip"}), self.board)
+        self.assertNotEqual(same.body, changed.body)
+
     def test_shell_inline_assets_data_escape_gzip_and_no_cross_request_leak(self):
         payload = "</script><script>alert('unexpected')</script>"
         self.board["日經 225"]["source"] = payload
@@ -128,7 +169,8 @@ class CloseCalendar(unittest.IsolatedAsyncioTestCase):
     async def test_new_year_dst_and_retention_on_timeout_or_empty_feed(self):
         days = nyse.parse_calendar(NYSE * 2, 2027)
         self.assertEqual(len(days), 6)
-        with patch.object(nyse, "_snapshot", (nyse._BUNDLED, None)), \
+        old = nyse._BUNDLED | {date(2028, 12, 21)}
+        with patch.object(nyse, "_snapshot", (old, None)), \
                 patch.object(nyse, "_download", side_effect=[days, TimeoutError(), frozenset()]), \
                 patch.object(nyse.asyncio, "sleep", AsyncMock(
                     side_effect=[None, None, asyncio.CancelledError()])) as pause:
@@ -136,6 +178,7 @@ class CloseCalendar(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await nyse.maintain()
             self.assertEqual([c.args[0] for c in pause.await_args_list], [86400, 3600, 3600])
+            self.assertFalse(nyse.is_early_close(date(2028, 12, 21)))
             self.assertTrue(nyse.is_early_close(date(2026, 12, 24)))
             self.assertEqual(nyse.status()["source"], nyse.URL)
             self.assertIn(2029, nyse.status()["years"])

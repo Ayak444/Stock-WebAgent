@@ -222,6 +222,27 @@ const count = (text, pattern) => (text.match(pattern) || []).length;
   assert.equal(initCalls.filter(name => name === 'fetchHomeOverview').length, 1);
   assert.equal(initCalls.filter(name => name === 'fetchHomeNews').length, 1);
   assert.ok(!initCalls.includes('fetchWarData'));
+  assert.equal(initCalls[0], 'fetchRankings');
+  assert.ok(!initCalls.includes('fetchMarketCalendar') && !initCalls.includes('checkHealth'));
+  for (const mode of ['scroll', 'timer', 'manual']) {
+    let visible, timeout, disconnected = false, cleared = false, loads = 0;
+    const news = {querySelector: () => mode !== 'manual'};
+    initial.document.getElementById = () => news;
+    initial.fetchHomeNews = () => loads++;
+    initial.IntersectionObserver = class {
+      constructor(callback) {visible = callback;}
+      observe(target) {assert.equal(target, news);}
+      disconnect() {disconnected = true;}
+    };
+    initial.setTimeout = (cb, delay) => {assert.equal(delay, 2500); timeout = cb; return 42;};
+    initial.clearTimeout = id => {assert.equal(id, 42); cleared = true;};
+    initial.scheduleHomeNews();
+    visible([{isIntersecting: false}]);
+    assert.equal(loads, 0);
+    if (mode === 'scroll') visible([{isIntersecting: true}]); else timeout();
+    assert.equal(loads, mode === 'manual' ? 0 : 1);
+    assert.ok(disconnected && cleared);
+  }
   // Execute actual motion/entry helpers. CDN failures and reduced motion cannot gate entry.
   const motionSource = slice('let landingAnimationDone = false;', '// KEYBOARD SHORTCUTS');
   for (const mode of ['no-gsap', 'reduced', 'active', 'throw', 'stalled']) {
