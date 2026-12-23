@@ -142,6 +142,43 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row['source'], 'Yahoo Finance 一般交易時段報價' if holiday
                                  else 'Yahoo Finance · 前收 NAVER Finance')
 
+    async def test_preopen_zero_is_not_the_us_regular_session_change(self):
+        for symbol, code, exchange, price, prior, change in (
+            ('TSM', 'TSM', 'NYS', 347.09, 358.04, -10.95),
+            ('NVDA', 'NVDA.O', 'NSQ', 134.93, 141.44, -6.51),
+        ):
+            base = f'/stock/{code}/'
+            basic = dict(reutersCode=code, stockEndType='stock', stockExchangeType={'code': exchange},
+                         currencyType={'code': 'USD'}, marketStatus='PREOPEN',
+                         localTradedAt='2026-12-18T20:51:00-05:00', closePrice=price,
+                         compareToPreviousClosePrice='0', fluctuationsRatio='0')
+            rows = [dict(localTradedAt=f'2026-12-{day}T16:00:00-05:00', closePrice=value,
+                         reutersCode=code, stockExchangeType={'code': exchange})
+                    for day, value in [(18, price), (17, prior)]]
+            rows[0]['compareToPreviousClosePrice'] = change
+
+            async def read(url, timeout):
+                if url.endswith(base + 'basic'):
+                    return basic
+                if base + 'price?' in url:
+                    return rows
+                return None
+
+            with self.subTest(symbol=symbol):
+                row = await fetch_macro(read, symbol)
+                self.assertEqual((row['session'], row['as_of']), ('close', '2026-12-18T21:00:00+00:00'))
+                self.assertEqual([point[1] for point in row['history']], [prior, price])
+                self.assertEqual((row['previous_close'], row['price'], row['change']), (prior, price, change))
+                self.assertEqual(row['pct_change'], round(change / prior * 100, 2))
+                for target, invalid in [(basic, dict(closePrice=price + 1)), (basic, dict(reutersCode='OTHER')),
+                                        (rows[0], dict(compareToPreviousClosePrice=0)),
+                                        (rows[0], dict(localTradedAt=basic['localTradedAt'])),
+                                        (rows[1], dict(localTradedAt=rows[0]['localTradedAt']))]:
+                    with patch.dict(target, invalid):
+                        missing = await fetch_macro(read, symbol)
+                        self.assertFalse(missing['available'])
+                        self.assertIsNone(missing['change'])
+
     async def test_twse_repairs_missing_friday_with_verified_previous(self):
         stamps = [int(datetime.fromisoformat(f'2026-12-{d}T09:00:00+08:00').timestamp()) for d in (17, 18, 21)]
 
