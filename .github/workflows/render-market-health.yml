@@ -1,0 +1,74 @@
+name: Monitor Render market data
+
+on:
+  schedule:
+    - cron: '3,10,18,25,33,40,48,55 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: render-market-health
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the eight public market indicators
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import math
+          import time
+
+          names = {"台灣加權", "費城半導體", "S&P 500", "VIX 恐慌",
+                   "台積電 ADR", "輝達", "日經 225", "韓國綜合"}
+
+          def number(value):
+              return type(value) in (int, float) and math.isfinite(value)
+
+          def valid(row):
+              if not isinstance(row, dict) or row.get("available") is not True:
+                  return False
+              if row.get("stale") is not False or not row.get("as_of"):
+                  return False
+              if not all(number(row.get(k)) for k in ("price", "previous_close", "change", "pct_change")):
+                  return False
+              points = row.get("history")
+              return (row["price"] > 0 and row["previous_close"] > 0
+                      and isinstance(points, list) and len(points) >= 2
+                      and all(isinstance(p, list) and len(p) == 2
+                              and all(number(x) and x > 0 for x in p) for p in points))
+
+          for attempt in range(1, 4):
+              start = time.monotonic()
+              conn = http.client.HTTPSConnection("ayak4-trading-strategy-bot-l4oa.onrender.com", timeout=75)
+              status, count, result = None, 0, "incomplete"
+              try:
+                  conn.request("GET", "/macro", headers={"Accept": "application/json"})
+                  response = conn.getresponse()
+                  status = response.status
+                  if status == 200:
+                      payload = json.loads(response.read(256 * 1024))
+                      data = payload.get("data") if isinstance(payload, dict) else None
+                      if isinstance(data, dict):
+                          count = sum(valid(data.get(name)) for name in names)
+                          if payload.get("status") == "success" and set(data) == names and count == len(names):
+                              result = "ok"
+              except (OSError, http.client.HTTPException, ValueError, OverflowError) as exc:
+                  result = type(exc).__name__
+              finally:
+                  conn.close()
+              elapsed = time.monotonic() - start
+              print(f"attempt={attempt} http={status} valid={count}/8 elapsed={elapsed:.3f}s result={result}", flush=True)
+              if result == "ok":
+                  break
+              if attempt < 3:
+                  time.sleep(15)
+          else:
+              raise SystemExit("Market checks failed after three attempts")
+          PY

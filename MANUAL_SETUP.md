@@ -69,6 +69,14 @@
 
 Actions 會核對台北交易日。當天完整掃描後，`completed_no_signal` 代表未發現訊號，`completed_delivered` 代表符合條件的通知皆已記錄為送達，`market_closed` 代表確認休市。未取得這三種狀態會回報尚未確認，請檢查下一次排程或 Render Logs。`/health` 可用於檢查服務與部署 SHA；ETF 結果以專用狀態端點為準。GitHub 排程可能延遲或略過，公開儲存庫連續 60 天沒有活動時也會停用排程。
 
+## Render 免費方案的市場指標監測
+
+[Monitor Render market data](.github/workflows/render-market-health.yml) 在預設分支啟用 GitHub Actions 後，每隔 7 或 8 分鐘讀取一次正式站公開的 `/macro`。在 GitHub 的 **Actions → Monitor Render market data** 可查看每次 HTTP 狀態、八項行情有效數及耗時，也可選 **Run workflow** 手動執行。失敗時隔 15 秒重試，最多嘗試三次。此流程使用公開儲存庫的標準 Ubuntu runner，無需金鑰，與 ETF 掃描排程各自獨立。
+
+[Render 免費方案](https://render.com/docs/free) 的 Web Service 連續 15 分鐘沒有流量就可能休眠，下一次連線需等待喚醒。監測請求會產生流量，能降低休眠機率。[GitHub 排程](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) 可能延遲或略過，公開儲存庫連續 60 天沒有活動也會停用排程，因此無法保證全天運作或首次載入一定低於一秒。
+
+每個 Render 工作區每月有 750 小時免費執行額度，由所有免費 Web Service 共享。單一服務連續運行 31 天會用掉 744 小時，額度耗盡可能使整個工作區的免費服務暫停。若需節省額度，在此工作流程選單使用 **Disable workflow** 即可停止監測。
+
 ## 本次儀表板修正的部署與排錯
 
 主要網站為 https://ayak4-trading-strategy-bot-l4oa.onrender.com/ 。請在 **對應這個網址的 Render Web Service** 部署 GitHub 最新版，Environment 也必須儲存在這個服務；另一個 Render 服務的健康狀態不代表此服務設定相同。
