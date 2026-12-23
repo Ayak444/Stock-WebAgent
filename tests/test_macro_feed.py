@@ -80,6 +80,32 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row['change'], -20 if outage else -10)
                 self.assertEqual(row['previous_close'], 1000)
 
+    async def test_absent_friday_timestamp_never_rewrites_thursday(self):
+        thursday = int(datetime.fromisoformat('2026-12-17T09:00:00+08:00').timestamp())
+        friday = '2026-12-18T13:30:00+08:00'
+        monday = thursday + 4 * 86400
+        for reported_price in (1000, 999, None):
+            async def read(url, timeout):
+                if url == TWSE:
+                    return {'rtcode': '0000', 'msgArray': [dict(ex='tse', c='t00', d='20261221',
+                                                                t='09:39:00', z='990', y='1000')]}
+                if 'query2.' in url:
+                    chart = {'meta': dict(symbol='^TWII', instrumentType='INDEX', dataGranularity='1d'),
+                             'timestamp': [thursday, monday], 'indicators': {'quote': [{'close': [970, 991]}]}}
+                    return {'chart': {'result': [chart]}}
+                if '/price?' in url and reported_price is not None:
+                    return [dict(worldIndexSymbol='.TWII', localTradedAt=friday, closePrice=reported_price)]
+                return None
+
+            with self.subTest(reported_price=reported_price):
+                row = await fetch_macro(read, '^TWII')
+                expected = [[thursday, 970]]
+                if reported_price == 1000:
+                    expected.append([int(datetime.fromisoformat(friday).timestamp()), 1000])
+                self.assertEqual(row['history'][:-1], expected)
+                self.assertEqual(row['history'][-1], [monday + 39 * 60, 990])
+                self.assertEqual((row['previous_close'], row['change']), (1000, -10))
+
     async def test_twse_repairs_missing_friday_with_verified_previous(self):
         stamps = [int(datetime.fromisoformat(f'2026-12-{d}T09:00:00+08:00').timestamp()) for d in (17, 18, 21)]
 
