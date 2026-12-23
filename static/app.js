@@ -99,15 +99,32 @@ document.addEventListener('keydown', (e) => {
 // ============================
 // INIT
 // ============================
+// Let quotes paint first. Scrolling towards the news section starts its
+// request early, and the timer covers readers who stay above the fold.
+function scheduleHomeNews() {
+  if (typeof IntersectionObserver === 'undefined') return fetchHomeNews();
+  const news = document.getElementById('war-news');
+  if (!news) return;
+  const load = () => {
+    observer.disconnect();
+    clearTimeout(timer);
+    // A manual refresh may already have replaced the initial placeholder.
+    if (news.querySelector('.home-empty')) fetchHomeNews();
+  };
+  const observer = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting)) load();
+  }, {rootMargin: '300px'});
+  const timer = setTimeout(load, 2500);
+  observer.observe(news);
+}
+
 function init() {
   fetchRankings();
   if (typeof initializeWebSocket === 'function') initializeWebSocket();
   if (typeof initWorkspace === 'function') initWorkspace();
-  fetchMarketCalendar();
   fetchHomeOverview();
-  fetchHomeNews();
   fetchStockNames();
-  checkHealth();
+  scheduleHomeNews();
   updateAuthUI();
   restoreAuth();
 
@@ -124,6 +141,8 @@ document.addEventListener('DOMContentLoaded', init, {once: true});
 // Optional typography and motion must not hold the dashboard load event.
 if (typeof window !== 'undefined') {
   window.addEventListener('load', () => {
+    setTimeout(fetchMarketCalendar, 150);
+    setTimeout(checkHealth, 300);
     const extras = document.getElementById('home-enhancements');
     if (extras) document.head.append(document.importNode(extras.content, true));
   }, {once: true});

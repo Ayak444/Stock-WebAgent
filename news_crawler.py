@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 import calendar
 import re
+from time import monotonic
 from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Lock
 
@@ -31,24 +32,34 @@ RSS_SOURCES = {
 SOURCE_ALIASES = {"investing": "ltn_business"}
 
 
-# Share only in-progress reads. Callers decide how long to wait and how many
-# rows to use. Finished feeds are never retained here.
+# Reuse parsed public feeds across both the dashboard and news readers.
+# Each caller still slices, copies and checks the age of its own rows.
+_FEED_TTL_SECONDS = 300
+_feed_cache = {}
 _SHARED_RSS_LIMIT = 100
 _feed_lock = Lock()
 _feed_flights = {}
 
 
 def _submit_feed(key, timeout):
-    identity = (key, timeout)
+    identity = (key, RSS_SOURCES[key].get("url"), timeout)
 
     def release(completed):
         with _feed_lock:
             if _feed_flights.get(identity) is completed:
                 del _feed_flights[identity]
+                if not completed.cancelled() and completed.exception() is None and completed.result():
+                    _feed_cache[identity] = (monotonic() + _FEED_TTL_SECONDS, completed)
 
     with _feed_lock:
+        cached = _feed_cache.get(identity)
+        if cached:
+            expires, future = cached
+            if monotonic() < expires:
+                return future
+            del _feed_cache[identity]
         future = _feed_flights.get(identity)
-        if future is not None and not future.done():
+        if future is not None:
             return future
         future = NEWS_EXECUTOR.submit(NewsCrawler.fetch_rss, key, _SHARED_RSS_LIMIT, timeout)
         _feed_flights[identity] = future
