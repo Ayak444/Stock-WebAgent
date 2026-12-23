@@ -9,8 +9,6 @@
 <link rel="apple-touch-icon" href="/static/market-192.png">
 <meta name="theme-color" content="#263E70">
 <link rel="icon" href="/static/favicon.svg?v=20261226" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 /* Hallmark · shape: app screen · genre: dashboard · theme: custom
  * paper: oklch(19% 0.03 250) · accent: oklch(84% 0.11 220) · display: Inter · body: Inter
@@ -34,12 +32,11 @@ html,body { overflow-x:clip }
 <script defer src="/static/backtest.js?v=20261222"></script>
 <script defer src="/static/news.js?v=20261222"></script>
 <script defer src="/static/screener.js?v=20261226"></script>
-<script defer src="/static/insights.js?v=20261228"></script>
+<script defer src="/static/insights.js?v=20261229"></script>
 <script defer src="/static/fundamentals.js?v=20261222"></script>
 <script defer src="/static/chat.js?v=20261222"></script>
 <script defer src="/static/market-tools.js?v=20261227"></script>
-<script defer src="/static/app.js?v=20261222"></script>
-<script async fetchpriority="low" src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+<script defer src="/static/app.js?v=20261229"></script>
 </head>
 <body>
 
@@ -649,5 +646,10 @@ html,body { overflow-x:clip }
 <!-- ===== Toast Container ===== -->
 <div class="toast-container" id="toast-container"></div>
 
+<template id="home-enhancements">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<script async fetchpriority="low" src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+</template>
 </body>
 </html>

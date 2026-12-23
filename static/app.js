@@ -100,6 +100,7 @@ document.addEventListener('keydown', (e) => {
 // INIT
 // ============================
 function init() {
+  fetchRankings();
   if (typeof initializeWebSocket === 'function') initializeWebSocket();
   if (typeof initWorkspace === 'function') initWorkspace();
   fetchMarketCalendar();
@@ -112,7 +113,6 @@ function init() {
 
   initLanding();
 
-  fetchRankings();
   fetchMarketStatus();
   updateClock();
   setInterval(updateClock, 1000);
@@ -120,3 +120,11 @@ function init() {
 }
 
 document.addEventListener('DOMContentLoaded', init, {once: true});
+
+// Optional typography and motion must not hold the dashboard load event.
+if (typeof window !== 'undefined') {
+  window.addEventListener('load', () => {
+    const extras = document.getElementById('home-enhancements');
+    if (extras) document.head.append(document.importNode(extras.content, true));
+  }, {once: true});
+}

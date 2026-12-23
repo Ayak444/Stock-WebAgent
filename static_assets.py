@@ -1,6 +1,13 @@
 """HTTP compression and revalidation for public assets only."""
 
+import gzip
+import json
+import re
+from functools import lru_cache
+from pathlib import Path
+
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.responses import HTMLResponse
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
@@ -46,3 +53,47 @@ class StaticAssets:
             await send(message)
 
         await handler(scope, receive, send_asset)
+
+
+@lru_cache(maxsize=1)
+def _home_shell():
+    """Build once per process from the same ordered asset list as static/index.html."""
+    static = Path("static")
+    html = (static / "index.html").read_text(encoding="utf-8")
+    scripts = []
+
+    def inline_style(match):
+        css = (static / match[1]).read_text(encoding="utf-8")
+        return f"<style>{css}</style>"
+
+    def defer_script(match):
+        # Inline classic scripts do not support defer. Run at the end of the
+        # document in the original order, retaining separate script tags.
+        js = (static / match[1]).read_text(encoding="utf-8")
+        scripts.append(f"<script>{js}</script>")
+        return ""
+
+    html = re.sub(r'<link rel="stylesheet" href="/static/([\w.-]+\.css)\?v=[\w.-]+">', inline_style, html)
+    html = re.sub(r'<script defer src="/static/([\w.-]+\.js)\?v=[\w.-]+"></script>', defer_script, html)
+    return html.replace("</body>", "\n".join(scripts) + "\n</body>")
+
+
+@lru_cache(maxsize=2)
+def _home_bytes(snapshot, compressed):
+    # Only public data goes into this shared response. Escape the HTML raw-text
+    # terminator even though the JSON block is inert and never evaluated as JS.
+    markup = '<script type="application/json" id="initial-macro">' + snapshot.replace("<", r"\u003c") + "</script>"
+    body = _home_shell().replace("</body>", markup + "\n</body>").encode("utf-8")
+    return gzip.compress(body, compresslevel=5, mtime=0) if compressed else body
+
+
+def home_response(headers, data):
+    compressed = _accepts_gzip(headers)
+    snapshot = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return HTMLResponse(_home_bytes(snapshot, compressed), headers={
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "Vary": "Accept-Encoding",
+        **({"Content-Encoding": "gzip"} if compressed else {}),
+    })

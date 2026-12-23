@@ -303,6 +303,15 @@ function scheduleMarketRefresh(container, previous, version) {
   }, 5000);
 }
 
+function initialMarketData() {
+  const text = document.getElementById('initial-macro')?.textContent;
+  if (!text) return null;
+  try {
+    const data = JSON.parse(text);
+    return data && Object.keys(data).length === 8 ? data : null;
+  } catch (_) { return null; }
+}
+
 async function fetchRankings() {
   const container = document.getElementById('rankings-content');
   if (!container || homeMacroLoading) return;
@@ -310,7 +319,8 @@ async function fetchRankings() {
   homeMacroLoading = true;
   container.innerHTML = '<p class="home-empty">正在讀取市場指標…</p>';
   try {
-    const result = await apiCall('/macro');
+    const initial = version === 1 && initialMarketData();
+    const result = initial ? {status: 'success', data: initial} : await apiCall('/macro');
     if (!['success', 'partial'].includes(result.status) || !result.data || !Object.keys(result.data).length) { container.textContent = result.message || '市場指標暫時沒有可用資料。'; return; }
     renderMarketBoard(container, result.data);
     if (Object.values(result.data).some(row => row?.refreshing)) scheduleMarketRefresh(container, result.data, version);

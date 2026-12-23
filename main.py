@@ -533,13 +533,12 @@ async def service_worker():
 
 @app.get("/")
 @app.head("/")
-def root():
+def root(request: Request):
     if os.path.exists("static/index.html"):
-        return FileResponse("static/index.html", headers={
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "Pragma": "no-cache",
-            "Expires": "0",
-        })
+        from async_data_provider import cached_macro_snapshot
+        from static_assets import home_response
+
+        return home_response(request.headers, cached_macro_snapshot())
     return {"status": "alive", "message": "API 運作中", "docs": "/docs"}
 
 # ===== WebSocket 實時推送端點 =====
