@@ -382,6 +382,9 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
             local, price, prior, session, _ = _nikkei_news(page())
             self.assertEqual(local.isoformat(), '2026-12-30T15:30:00+09:00')
             self.assertEqual((price, prior, session), (60600, 60000, 'close'))
+            self.assertEqual(_nikkei_news(page(time='12/30 15:30 大引')), _nikkei_news(page()))
+            for invalid in ('12/30 11:30 前引', '12/30 15:29 大引', '01/04 15:30 大引'):
+                self.assertIsNone(_nikkei_news(page(time=invalid)))
             for bad in [dict(code='N101/F'), dict(diff=0), dict(diffPercent=4), dict(time='12/30 12:01')]:
                 self.assertIsNone(_nikkei_news(page(**bad)))
 
