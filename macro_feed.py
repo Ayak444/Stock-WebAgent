@@ -113,16 +113,23 @@ def _merge(symbol, candidate, daily, payload, rows, now):
             source = f"Yahoo Finance · 前收 {source}"
 
     points = [p for p in daily.get("history", []) if market_time(symbol, p[0]).date() < day]
+    verified = _history(symbol, rows, day)
     if not points:
-        points = _history(symbol, rows, day)
-    # Only fill a hole when Yahoo actually supplies that session's date.
-    # Subtracting one calendar day would fabricate bars on holidays.
+        points = verified
+    elif (verified and verified[-1][1] == round(previous, 2)
+          and market_time(symbol, verified[-1][0]).date() > market_time(symbol, points[-1][0]).date()):
+        # A missing session has no Yahoo timestamp. Recover its real date,
+        # without replacing the last *valid* close with another day's price.
+        points.append(verified[-1])
     if daily_day == day:
-        timestamps = payload["chart"]["result"][0]["timestamp"]
+        chart = payload["chart"]["result"][0]
+        timestamps = chart["timestamp"]
+        closes = chart["indicators"]["quote"][0]["close"]
         prior = finite_number(timestamps[-2], True) if len(timestamps) >= 2 else None
-        if prior and 0 < ts - prior <= 10 * 86400 and market_time(symbol, prior).date() < day:
-            points = [p for p in points if p[0] < prior]
-            points.append([int(prior), round(previous, 2)])
+        if prior and closes[-2] is None and 0 < ts - prior <= 10 * 86400:
+            prior_day = market_time(symbol, prior).date()
+            if prior_day < day and (not points or market_time(symbol, points[-1][0]).date() < prior_day):
+                points.append([int(prior), round(previous, 2)])
     return make_quote(symbol, price, previous, ts, source, points, session, now, fallback=source != "TWSE 證交所")
 
 
@@ -151,13 +158,19 @@ async def fetch_macro(get_json, symbol):
     async def market_feeds():
         payload = await read(yahoo)
         daily = macro_quote(payload, symbol)
-        if daily.get("previous_close") and not daily["stale"] and daily["session"] != "daily":
+        history = daily.get("history", [])
+        need_history = len(history) < 2
+        if not need_history:
+            expected = market_time(symbol, history[-1][0]).date() - timedelta(days=1)
+            while expected.weekday() >= 5:
+                expected -= timedelta(days=1)
+            need_history = market_time(symbol, history[-2][0]).date() < expected
+        if not need_history and daily.get("previous_close") and not daily["stale"] and daily["session"] != "daily":
             return payload, daily, [], None
 
         sources = [naver()]
         if symbol in ("^N225", "^KS11", "^TWII"):
             sources.append(intraday())
-        need_history = len(daily.get("history", [])) < 2
         if need_history:
             sources.append(read(base + "/price?pageSize=60&page=1"))
         candidates = await asyncio.gather(*sources)
