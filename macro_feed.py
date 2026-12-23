@@ -1,5 +1,6 @@
 """Bounded public quote sources for the eight dashboard instruments."""
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,7 @@ from market_provenance import (
 
 EASTMONEY = ("https://push2delay.eastmoney.com/api/qt/stock/get?secid=100.N225"
              "&fields=f43,f57,f58,f60,f86,f59,f170,f169,f124,f152,f13,f107")
+NIKKEI_NEWS = "https://www.nikkei.com/marketdata/quote/NK225/"
 NIKKEI = "https://indexes.nikkei.co.jp/nkave"
 TWSE = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_t00.tw&json=1&delay=0"
 NAVER = {
@@ -60,6 +62,34 @@ def _nikkei(html):
     return local, price, previous, "close" if hhmm == 1530 else "intraday", "Nikkei 日經指數"
 
 
+def _nikkei_news(html):
+    # This page also carries derivatives and other indices. Read only the
+    # published NK225 spot instrument from its own page data.
+    _, marker, fragment = html.partition('<script id="__NEXT_DATA__" type="application/json">')
+    if not marker:
+        return None
+    props = json.loads(fragment.partition("</script>")[0])["props"]["pageProps"]
+    value = props["indicatorValue"]
+    if props["page"] != "NK225" or value["code"] != "N101/T":
+        return None
+    zone = ZoneInfo("Asia/Tokyo")
+    now = datetime.now(timezone.utc).astimezone(zone)
+    # A Dec 31 (or earlier) close can still be on screen in January.
+    year = now.year - int(now.month == 1 and value["time"].startswith("12/"))
+    local = datetime.strptime(f"{year} " + value["time"], "%Y %m/%d %H:%M").replace(tzinfo=zone)
+    hhmm = local.hour * 100 + local.minute
+    if local.weekday() >= 5 or not (900 <= hhmm <= 1130 or 1230 <= hhmm <= 1530):
+        return None
+    price = finite_number(value["value"], True)
+    previous = finite_number(value["closeValue"], True)
+    delta = finite_number(value["diff"])
+    percent = finite_number(value["diffPercent"])
+    if (not price or not previous or delta is None or percent is None
+            or round(price - previous, 2) != delta or abs(delta * 100 / previous - percent) > 0.011):
+        return None
+    return local, price, previous, "close" if hhmm == 1530 else "intraday", "Nikkei 日本經濟新聞"
+
+
 def _eastmoney(payload):
     """Eastmoney spot Nikkei 225. Price and percentage fields use hundredths."""
     d = payload["data"]
@@ -79,7 +109,7 @@ def _eastmoney(payload):
 
 
 def nikkei_warning(url, reason, started):
-    source = "Nikkei" if url == NIKKEI else "Eastmoney"
+    source = {NIKKEI: "Nikkei", NIKKEI_NEWS: "NikkeiNews", EASTMONEY: "Eastmoney"}[url]
     logging.getLogger(__name__).warning("%s ^N225 %s %.0fms", source, reason, (time.monotonic() - started) * 1000)
 
 
@@ -295,7 +325,7 @@ async def fetch_macro(get_json, symbol, on_fallback=None):
         async def spot(url, parser):
             started = time.monotonic()
             try:
-                data = await get_json(url, timeout=1.5)
+                data = await get_json(url, timeout=0.85 if url == EASTMONEY else 1.5)
             except Exception as exc:
                 nikkei_warning(url, type(exc).__name__, started)
                 return None
@@ -312,9 +342,10 @@ async def fetch_macro(get_json, symbol, on_fallback=None):
                 return None
             return result
 
-        official, alternate, feeds = await asyncio.gather(
-            spot(NIKKEI, _nikkei), spot(EASTMONEY, _eastmoney), market_feeds())
-        feeds[2].append(alternate)
+        official, news, alternate, feeds = await asyncio.gather(
+            spot(NIKKEI, _nikkei), spot(NIKKEI_NEWS, _nikkei_news),
+            spot(EASTMONEY, _eastmoney), market_feeds())
+        feeds[2].extend((news, alternate))
     else:
         feeds, official = await market_feeds(), None
     return _select(symbol, feeds, official, parse)

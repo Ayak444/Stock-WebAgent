@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List, Tuple
 import json
 from cache_layer import cache_manager
-from macro_feed import EASTMONEY, NIKKEI, fetch_macro, nikkei_warning
+from macro_feed import EASTMONEY, NIKKEI, NIKKEI_NEWS, fetch_macro, nikkei_warning
 from market_provenance import is_stale, unavailable_quote, institutional_provider
 
 _MACRO_TICKERS = {
@@ -139,9 +139,16 @@ class AsyncDataProvider:
     
     async def _get_json(self, url: str, timeout: float = 10):
         """Fetch JSON, except for the official Nikkei UTF-8 index page."""
-        if url in (NIKKEI, EASTMONEY):
+        if url in (NIKKEI, NIKKEI_NEWS, EASTMONEY):
             started = time.monotonic()
             try:
+                if url == NIKKEI_NEWS:
+                    await self._ensure_session()
+                    async with self.session.get(url, headers=HEADERS, timeout=timeout, allow_redirects=False) as resp:
+                        if resp.status == 200:
+                            return await resp.text(encoding="utf-8")
+                        nikkei_warning(url, f"HTTP_{resp.status}", started)
+                        return None
                 return await asyncio.wait_for(asyncio.to_thread(_nikkei_request, url, timeout), timeout)
             except requests.HTTPError as exc:
                 nikkei_warning(url, f"HTTP_{exc.response.status_code}" if exc.response is not None else "HTTPError", started)
