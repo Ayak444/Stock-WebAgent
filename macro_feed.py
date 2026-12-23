@@ -194,4 +194,18 @@ async def fetch_macro(get_json, symbol):
                 not best.get("previous_close") or _stamp(merged) > _stamp(best)
                 or (candidate is twse and twse and _stamp(merged) == _stamp(best))):
             best = merged
+    # A newer Yahoo price can win even when its preceding candle is from
+    # two sessions ago. Reconcile the baseline independently of quote age.
+    if best is daily and rows and daily.get("previous_close"):
+        stamp = _stamp(daily)
+        day = market_time(symbol, stamp).date()
+        points = daily["history"][:-1]
+        verified = _history(symbol, rows, day)
+        if verified and points:
+            prior_stamp, prior_price = verified[-1]
+            prior_day = market_time(symbol, prior_stamp).date()
+            if prior_day.weekday() < 5 and market_time(symbol, points[-1][0]).date() < prior_day:
+                return make_quote(symbol, daily["price"], prior_price, stamp,
+                                  "Yahoo Finance · 前收 NAVER Finance", points + [verified[-1]],
+                                  daily["session"], now, fallback=True)
     return best
