@@ -31,10 +31,10 @@ jobs:
           def number(value):
               return type(value) in (int, float) and math.isfinite(value)
 
-          def valid(row):
+          def complete(row):
               if not isinstance(row, dict) or row.get("available") is not True:
                   return False
-              if row.get("stale") is not False or not row.get("as_of"):
+              if not row.get("as_of"):
                   return False
               if not all(number(row.get(k)) for k in ("price", "previous_close", "change", "pct_change")):
                   return False
@@ -56,16 +56,29 @@ jobs:
                       payload = json.loads(response.read(256 * 1024))
                       data = payload.get("data") if isinstance(payload, dict) else None
                       if isinstance(data, dict):
-                          count = sum(valid(data.get(name)) for name in names)
-                          if payload.get("status") == "success" and set(data) == names and count == len(names):
-                              result = "ok"
+                          stale_closes = []
+                          for name in sorted(names):
+                              row = data.get(name)
+                              if not complete(row):
+                                  continue
+                              if row.get("stale") is False:
+                                  count += 1
+                              elif row.get("stale") is True and row.get("session") == "close":
+                                  stale_closes.append(name)
+                          if set(data) == names:
+                              if payload.get("status") == "success" and count == len(names):
+                                  result = "ok"
+                              elif (payload.get("status") == "partial" and stale_closes
+                                    and count + len(stale_closes) == len(names)):
+                                  result = "stale_close"
+                                  print("::warning::Stale closing quotes for " + ", ".join(stale_closes))
               except (OSError, http.client.HTTPException, ValueError, OverflowError) as exc:
                   result = type(exc).__name__
               finally:
                   conn.close()
               elapsed = time.monotonic() - start
               print(f"attempt={attempt} http={status} valid={count}/8 elapsed={elapsed:.3f}s result={result}", flush=True)
-              if result == "ok":
+              if result in ("ok", "stale_close"):
                   break
               if attempt < 3:
                   time.sleep(15)

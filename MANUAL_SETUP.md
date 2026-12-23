@@ -71,7 +71,7 @@ Actions 會核對台北交易日。當天完整掃描後，`completed_no_signal`
 
 ## Render 免費方案的市場指標監測
 
-[Monitor Render market data](.github/workflows/render-market-health.yml) 在預設分支啟用 GitHub Actions 後，每隔 7 或 8 分鐘讀取一次正式站公開的 `/macro`。在 GitHub 的 **Actions → Monitor Render market data** 可查看每次 HTTP 狀態、八項行情有效數及耗時，也可選 **Run workflow** 手動執行。失敗時隔 15 秒重試，最多嘗試三次。此流程使用公開儲存庫的標準 Ubuntu runner，無需金鑰，與 ETF 掃描排程各自獨立。
+[Monitor Render market data](.github/workflows/render-market-health.yml) 在預設分支啟用 GitHub Actions 後，每隔 7 或 8 分鐘讀取一次正式站公開的 `/macro`。在 GitHub 的 **Actions → Monitor Render market data** 可查看每次 HTTP 狀態、八項行情有效數及耗時，也可選 **Run workflow** 手動執行。假日等時段若八項資料皆完整、僅收盤行情被標記過期且 API 回傳 `partial`，流程顯示 `stale_close` 警告並列出受影響的指標，不把舊收盤計入有效項數，也不重試。盤中過期、資料缺漏或請求失敗時隔 15 秒重試，最多嘗試三次。此流程使用公開儲存庫的標準 Ubuntu runner，無需金鑰，與 ETF 掃描排程各自獨立。
 
 [Render 免費方案](https://render.com/docs/free) 的 Web Service 連續 15 分鐘沒有流量就可能休眠，下一次連線需等待喚醒。監測請求會產生流量，能降低休眠機率。[GitHub 排程](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule) 可能延遲或略過，公開儲存庫連續 60 天沒有活動也會停用排程，因此無法保證全天運作或首次載入一定低於一秒。
 
