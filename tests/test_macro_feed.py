@@ -334,3 +334,21 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
                         normal = dates.index(earlier if earlier in dates else later)
                         rows[normal]['localTradedAt'] = f'{dates[normal]}T13:00:00{zone}'
                         self.assertIsNone(_naver(basic, symbol, rows))
+
+    async def test_official_nikkei_http_is_bounded_and_isolated(self):
+        from async_data_provider import AsyncDataProvider
+        from macro_feed import NIKKEI
+
+        provider = AsyncDataProvider()
+        with patch('async_data_provider.requests.Session') as session:
+            client = session.return_value.__enter__.return_value
+            client.get.return_value.status_code = 200
+            client.get.return_value.content = '日経平均株価'.encode()
+            self.assertEqual(await provider._get_json(NIKKEI, timeout=1), '日経平均株価')
+            self.assertEqual(client.get.call_args.args, (NIKKEI,))
+            self.assertFalse(client.get.call_args.kwargs['allow_redirects'])
+            self.assertEqual(client.get.call_args.kwargs['timeout'], 1)
+            self.assertFalse(client.trust_env)
+            client.get.return_value.status_code = 403
+            self.assertIsNone(await provider._get_json(NIKKEI, timeout=1))
+            self.assertIsNone(provider.session)
