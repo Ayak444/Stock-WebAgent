@@ -1,4 +1,5 @@
 """Exercise the eight instruments offline with a fixed Monday morning in Taipei."""
+import asyncio
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
@@ -47,6 +48,37 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([quote[k] for k in ('previous_close', 'price', 'change', 'pct_change')],
                                  [1000, 1010, 10, 1])
                 self.assertEqual([p[1] for p in quote['history']], [1000, 1010])
+
+    async def test_twse_waits_in_parallel_with_alternatives(self):
+        for outage in (False, True):
+            backup = asyncio.Event()
+            order = []
+
+            async def read(url, timeout):
+                if url == TWSE:
+                    order.append(('start', timeout))
+                    await backup.wait()
+                    order.append(('end', timeout))
+                    if outage:
+                        raise TimeoutError()
+                    return {'rtcode': '0000', 'msgArray': [dict(ex='tse', c='t00', d='20261221',
+                                                                t='09:39:00', z='990', y='1000')]}
+                if 'query2.' in url:
+                    order.append(('yahoo', timeout))
+                if url.endswith('/basic'):
+                    order.append(('naver', timeout))
+                    backup.set()
+                    return dict(reutersCode='.TWII', stockEndType='index', stockExchangeType={'code': 'TAI'},
+                                marketStatus='OPEN', localTradedAt='2026-12-21T09:25:00+08:00',
+                                closePrice='980', compareToPreviousClosePrice='-20', fluctuationsRatio='-2')
+                return None
+
+            with self.subTest(outage=outage):
+                row = await asyncio.wait_for(fetch_macro(read, '^TWII'), timeout=1)
+                self.assertEqual(order, [('start', 4.2), ('yahoo', 2), ('naver', 2), ('end', 4.2)])
+                self.assertEqual(row['source'], 'NAVER Finance' if outage else 'TWSE 證交所')
+                self.assertEqual(row['change'], -20 if outage else -10)
+                self.assertEqual(row['previous_close'], 1000)
 
     async def test_twse_repairs_missing_friday_with_verified_previous(self):
         stamps = [int(datetime.fromisoformat(f'2026-12-{d}T09:00:00+08:00').timestamp()) for d in (17, 18, 21)]
