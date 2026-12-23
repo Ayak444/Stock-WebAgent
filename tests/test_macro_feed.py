@@ -106,6 +106,42 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row['history'][-1], [monday + 39 * 60, 990])
                 self.assertEqual((row['previous_close'], row['change']), (1000, -10))
 
+    async def test_newer_yahoo_price_uses_nearest_verified_session_across_weekend(self):
+        thursday = int(datetime.fromisoformat('2026-12-17T09:00:00+08:00').timestamp())
+        monday = thursday + 4 * 86400
+        live = monday + 39 * 60
+        for holiday in (False, True):
+            prior = '2026-12-17T13:30:00+08:00' if holiday else '2026-12-18T13:30:00+08:00'
+            previous = 970 if holiday else 1000
+
+            async def read(url, timeout):
+                if 'query2.' in url:
+                    meta = dict(symbol='^TWII', instrumentType='INDEX', dataGranularity='1d', gmtoffset=28800,
+                                regularMarketTime=live, regularMarketPrice=990)
+                    return {'chart': {'result': [dict(meta=meta, timestamp=[thursday, monday],
+                                                      indicators={'quote': [{'close': [970, 990]}]})]}}
+                if url.endswith('/basic'):
+                    return dict(reutersCode='.TWII', stockEndType='index', stockExchangeType={'code': 'TAI'},
+                                marketStatus='OPEN', localTradedAt='2026-12-21T09:20:00+08:00',
+                                closePrice='980', compareToPreviousClosePrice=980 - previous,
+                                fluctuationsRatio=round(100 * (980 - previous) / previous, 2))
+                if '/price?' in url:
+                    return [dict(worldIndexSymbol='.TWII', localTradedAt=prior, closePrice=previous)]
+                return None
+
+            with self.subTest(holiday=holiday):
+                row = await fetch_macro(read, '^TWII')
+                expected = [[thursday, 970]]
+                if not holiday:
+                    expected.append([int(datetime.fromisoformat(prior).timestamp()), 1000])
+                self.assertEqual(row['history'], expected + [[live, 990]])
+                self.assertEqual(row['as_of'], '2026-12-21T01:39:00+00:00')
+                self.assertEqual((row['previous_close'], row['change']), (previous, 990 - previous))
+                self.assertEqual(row['pct_change'], 2.06 if holiday else -1)
+                self.assertEqual(row['fallback'], not holiday)
+                self.assertEqual(row['source'], 'Yahoo Finance 一般交易時段報價' if holiday
+                                 else 'Yahoo Finance · 前收 NAVER Finance')
+
     async def test_twse_repairs_missing_friday_with_verified_previous(self):
         stamps = [int(datetime.fromisoformat(f'2026-12-{d}T09:00:00+08:00').timestamp()) for d in (17, 18, 21)]
 
