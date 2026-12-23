@@ -86,7 +86,15 @@ def _nikkei_news(html):
     now = datetime.now(timezone.utc).astimezone(zone)
     # A Dec 31 (or earlier) close can still be on screen in January.
     year = now.year - int(now.month == 1 and value["time"].startswith("12/"))
-    local = datetime.strptime(f"{year} " + value["time"], "%Y %m/%d %H:%M").replace(tzinfo=zone)
+    label = value["time"]
+    if label.endswith(" 15:30 大引"):
+        label = label.removesuffix(" 大引")
+    try:
+        local = datetime.strptime(f"{year} " + label, "%Y %m/%d %H:%M").replace(tzinfo=zone)
+    except ValueError:
+        return None
+    if local > now:
+        return None
     hhmm = local.hour * 100 + local.minute
     if local.weekday() >= 5 or not (900 <= hhmm <= 1130 or 1230 <= hhmm <= 1530):
         return None
