@@ -73,6 +73,51 @@ const count = (text, pattern) => (text.match(pattern) || []).length;
     assert.equal(board.innerHTML.match(/<polyline points="([^"]+)"/)[1].split(' ').length, days);
   }
   assert.deepEqual(calls, ['/macro']);
+
+  // A provisional board is usable during one quiet, bounded recheck.
+  const timers = [];
+  context.setTimeout = (fn, ms) => {assert.equal(ms, 5000); timers.push(fn);};
+  let active = true, focuses = 0;
+  board.closest = () => active;
+  context.document.activeElement = {focus: () => {focuses++;}};
+  board.querySelectorAll = () => [{}, context.document.activeElement];
+  const snapshot = (price, refreshing) => ({status: 'success', data: Object.fromEntries(
+    Object.entries(macro).map(([name, row]) => [name, {...row, price, refreshing, previous_close: 99, available: true}]))});
+  const provisional = async () => {
+    responses['/macro'] = snapshot(100, true);
+    await context.fetchRankings();
+    assert.equal(timers.length, 1);
+    return timers.shift();
+  };
+  const retry = await provisional();
+  click({market: '6'}); click({window: '5'});
+  responses['/macro'] = snapshot(101, true);
+  await retry();
+  assert.match(board.innerHTML, /<h4>日經 225<\/h4>/);
+  assert.match(board.innerHTML, /5 筆/);
+  assert.match(board.innerHTML, /101\.00/);
+  assert.equal(focuses, 1);
+  assert.equal(timers.length, 0);
+  for (const reason of ['hidden', 'away', 'failure', 'regression']) {
+    const recheck = await provisional(), before = board.innerHTML, n = calls.length;
+    active = reason !== 'away';
+    context.document.hidden = reason === 'hidden';
+    responses['/macro'] = snapshot(102, false);
+    if (reason === 'failure') responses['/macro'] = () => {throw new Error('offline');};
+    if (reason === 'regression') responses['/macro'].data['台灣加權'].as_of = '2024-12-31';
+    await recheck();
+    if (!active || context.document.hidden) assert.equal(calls.length, n);
+    assert.equal(board.innerHTML, before);
+    active = true; context.document.hidden = false;
+  }
+  const later = await provisional();
+  let finish;
+  responses['/macro'] = () => new Promise(resolve => {finish = resolve;});
+  const started = later();
+  responses['/macro'] = snapshot(103, false);
+  await context.fetchRankings();
+  finish(snapshot(102, false)); await started;
+  assert.match(board.innerHTML, /103\.00/);
   const sample = [{average_change: -2}, {average_change: 4}];
   assert.match(context.industryMeter(-2, sample), /loss" style="width:50%/);
   assert.match(context.industryMeter(4, sample), /gain" style="width:100%/);

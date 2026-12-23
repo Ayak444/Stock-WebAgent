@@ -25,6 +25,8 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
             asia = exchange in ('KS', 'TYO', 'TAI')
             kind = 'index' if symbol.startswith('^') else 'stock'
             at = '2026-12-21T09:30:00+08:00' if asia else '2026-12-18T16:00:00-05:00'
+            if symbol == '^VIX':
+                at = '2026-12-18T15:15:00-06:00'
             prior = '2026-12-18T13:30:00+08:00' if asia else '2026-12-17T16:00:00-05:00'
 
             async def read(url, timeout):
@@ -222,3 +224,113 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row['price'], 101 if current is recovered else 99)
                 self.assertEqual(row['stale'], current is not recovered)
                 cache.set.assert_called_with('macro_indices', board, ttl_seconds=45 if current is recovered else 15)
+
+    async def test_board_publishes_before_twse_and_refreshes_once(self):
+        import async_data_provider as provider
+        from cache_layer import MemoryCache
+
+        clock = self.enterContext(patch.object(provider, 'datetime', wraps=datetime))
+        clock.now.return_value = datetime.fromisoformat('2026-12-21T09:40:00+08:00')
+        cache = MemoryCache()
+        self.enterContext(patch.object(provider.cache_manager, 'memory_cache', cache))
+        api = provider.AsyncDataProvider()
+        release = asyncio.Event()
+        starts = []
+
+        async def read(url, timeout):
+            if url == TWSE:
+                starts.append(timeout)
+                await asyncio.wait_for(release.wait(), timeout)
+                return {'rtcode': '0000', 'msgArray': [dict(ex='tse', c='t00', d='20261221',
+                                                            t='09:39:00', z='990', y='1000')]}
+            if url.endswith('/basic'):
+                return dict(reutersCode='.TWII', stockEndType='index', stockExchangeType={'code': 'TAI'},
+                            marketStatus='CLOSE', localTradedAt='2026-12-21T09:25:00+08:00',
+                            closePrice='980', compareToPreviousClosePrice='-20', fluctuationsRatio='-2')
+            if '/price?' in url:
+                return [dict(localTradedAt='2026-12-18T13:30:00+08:00', closePrice=1000)]
+            return None
+
+        api._get_json = read
+        original = api._fetch_macro_symbol
+
+        async def fetch(symbol, name, on_fallback=None):
+            if symbol == '^TWII':
+                return await original(symbol, name, on_fallback)
+            return dict(available=True, source='fixture', as_of='2026-12-21T01:35:00+00:00',
+                        previous_close=200, price=201, session='intraday', fallback=False, stale=False)
+
+        api._fetch_macro_symbol = fetch
+        for deadline in (1.5, 0.5):
+            release.clear()
+            cold = deadline == 1.5
+            cache.delete('macro_indices')
+            boards = await asyncio.wait_for(asyncio.gather(*(api.get_macro_indices() for _ in range(8))), deadline)
+            self.assertFalse(release.is_set())
+            for board in boards:
+                self.assertEqual(len(board), 8)
+                row = board['台灣加權']
+                self.assertTrue(row['refreshing'])
+                self.assertEqual(row['session'], 'intraday')
+                self.assertEqual((row['price'], row['fallback']), (980, True) if cold else (990, False))
+            release.set()
+            await provider._macro_refresh
+            final = (await api.get_macro_indices())['台灣加權']
+            self.assertEqual((final['source'], final['price']), ('TWSE 證交所', 990))
+            self.assertFalse(final.get('refreshing'))
+        self.assertEqual(starts, [4.2, 4.2])
+
+    async def test_nikkei_validated_and_ranked_against_delayed_feed(self):
+        from macro_feed import NIKKEI
+
+        header = ('<header class="idx-header"><h1 class="name">日経平均株価</h1>'
+                  '<span id="datedtime">2026.12.21(10:39)</span><span id="current_price">60,400.00</span>'
+                  '<span id="diff">-600</span><span id="rate">-0.98%</span></header>')
+
+        async def read(url, timeout):
+            if url == NIKKEI:
+                return html
+            if url.endswith('/basic'):
+                return dict(reutersCode='.N225', stockEndType='index', stockExchangeType={'code': 'TYO'},
+                            marketStatus='OPEN', localTradedAt='2026-12-21T10:25:00+09:00',
+                            closePrice='60390', compareToPreviousClosePrice='-610', fluctuationsRatio='-1')
+            if '/price?' in url:
+                return [dict(localTradedAt='2026-12-18T15:30:00+09:00', closePrice='61000')]
+            return None
+
+        for html in (header, None, header.replace('日経平均株価', 'TOPIX'), header.replace('-0.98', '-1.5'),
+                     header.replace('10:39', '10:20'), header.replace('10:39', '10:59')):
+            with self.subTest(page=html):
+                row = await fetch_macro(read, '^N225')
+                self.assertEqual(row['source'], 'Nikkei 日經指數' if html == header else 'NAVER Finance')
+                self.assertEqual(row['previous_close'], 61000)
+                self.assertEqual(row['as_of'][11:16], '01:39' if html == header else '01:25')
+                self.assertEqual([p[1] for p in row['history']], [61000, 60400 if html == header else 60390])
+
+    async def test_half_days_use_exchange_clock_for_both_daily_closes(self):
+        from macro_feed import _naver, _history
+        for symbol, code, exchange, day, earlier, later, zone in (
+            ('TSM', 'TSM', 'NYS', '2026-11-27', '2026-11-25', '2026-11-30', '-05:00'),
+            ('NVDA', 'NVDA.O', 'NSQ', '2028-07-03', '2028-06-30', '2028-07-05', '-04:00'),
+        ):
+            basic = dict(reutersCode=code, stockEndType='stock', stockExchangeType={'code': exchange},
+                         currencyType={'code': 'USD'}, marketStatus='PREOPEN', closePrice=101,
+                         compareToPreviousClosePrice=0, fluctuationsRatio=0)
+            expected = datetime.fromisoformat(f'{day}T13:00:00{zone}')
+            for hour in (13, 16):
+                for dates in ((day, earlier), (later, day)):
+                    with self.subTest(symbol=symbol, hour=hour, dates=dates):
+                        basic['localTradedAt'] = f'{dates[0]}T20:00:00{zone}'
+                        rows = [dict(stockExchangeType={'code': exchange}, closePrice=101-i,
+                                     compareToPreviousClosePrice=1,
+                                     localTradedAt=f'{d}T{hour if d == day else 16}:00:00{zone}')
+                                for i, d in enumerate(dates)]
+                        stamp, price, prev, session, _ = _naver(basic, symbol, rows)
+                        self.assertEqual((price, prev, session), (101, 100, 'close'))
+                        if dates[0] == day:
+                            self.assertEqual(stamp, expected)
+                        else:
+                            self.assertEqual(_history(symbol, rows, stamp.date()), [[int(expected.timestamp()), 100]])
+                        normal = dates.index(earlier if earlier in dates else later)
+                        rows[normal]['localTradedAt'] = f'{dates[normal]}T13:00:00{zone}'
+                        self.assertIsNone(_naver(basic, symbol, rows))
