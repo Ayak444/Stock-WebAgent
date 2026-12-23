@@ -4,6 +4,7 @@
 替代原本的同步 requests 調用
 """
 import asyncio
+import time
 import aiohttp
 import requests
 import pandas as pd
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List, Tuple
 import json
 from cache_layer import cache_manager
-from macro_feed import NIKKEI, fetch_macro
+from macro_feed import EASTMONEY, NIKKEI, fetch_macro, nikkei_warning
 from market_provenance import is_stale, unavailable_quote, institutional_provider
 
 _MACRO_TICKERS = {
@@ -96,14 +97,18 @@ HEADERS = {
 }
 
 
-def _nikkei_page(timeout):
+def _nikkei_request(url, timeout):
     # The official index page rejects our aiohttp client. Keep this transport
     # independent of shared async sessions and bound both connect and read.
     with requests.Session() as client:
         client.trust_env = False
-        response = client.get(NIKKEI, headers=HEADERS, timeout=timeout, allow_redirects=False)
-        if response.status_code == 200:
-            return response.content.decode("utf-8")
+        response = client.get(url, headers=HEADERS, timeout=timeout, allow_redirects=False)
+        if response.status_code != 200:
+            raise requests.HTTPError(response=response)
+        result = response.content.decode("utf-8") if url == NIKKEI else response.json()
+        if result is None:
+            raise ValueError("empty quote response")
+        return result
 
 
 class AsyncDataProvider:
@@ -134,9 +139,16 @@ class AsyncDataProvider:
     
     async def _get_json(self, url: str, timeout: float = 10):
         """Fetch JSON, except for the official Nikkei UTF-8 index page."""
+        if url in (NIKKEI, EASTMONEY):
+            started = time.monotonic()
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(_nikkei_request, url, timeout), timeout)
+            except requests.HTTPError as exc:
+                nikkei_warning(url, f"HTTP_{exc.response.status_code}" if exc.response is not None else "HTTPError", started)
+            except Exception as exc:
+                nikkei_warning(url, type(exc).__name__, started)
+            return None
         try:
-            if url == NIKKEI:
-                return await asyncio.wait_for(asyncio.to_thread(_nikkei_page, timeout), timeout)
             await self._ensure_session()
             async with self.session.get(url, headers=HEADERS, timeout=timeout) as resp:
                 if resp.status == 200:

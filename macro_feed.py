@@ -1,5 +1,7 @@
 """Bounded public quote sources for the eight dashboard instruments."""
 import asyncio
+import logging
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -7,9 +9,11 @@ from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 
 from market_provenance import (
-    MARKETS, TW_TZ, finite_number, macro_quote, make_quote, market_time, session_close_hhmm,
+    MARKETS, TW_TZ, finite_number, macro_quote, make_quote, market_time, session_close_hhmm, is_stale,
 )
 
+EASTMONEY = ("https://push2delay.eastmoney.com/api/qt/stock/get?secid=100.N225"
+             "&fields=f43,f57,f58,f60,f86,f59,f170,f169,f124,f152,f13,f107")
 NIKKEI = "https://indexes.nikkei.co.jp/nkave"
 TWSE = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_t00.tw&json=1&delay=0"
 NAVER = {
@@ -54,6 +58,29 @@ def _nikkei(html):
     if previous <= 0 or abs(delta * 100 / previous - percent) > 0.011:
         return None
     return local, price, previous, "close" if hhmm == 1530 else "intraday", "Nikkei 日經指數"
+
+
+def _eastmoney(payload):
+    """Eastmoney spot Nikkei 225. Price and percentage fields use hundredths."""
+    d = payload["data"]
+    if (payload["rc"] != 0 or d["f57"] != "N225" or d["f58"] != "日经225"
+            or d["f107"] != 100 or d["f59"] != 2 or d["f152"] != 2
+            or any(type(d[key]) is not int for key in ("f43", "f60", "f86", "f169", "f170"))):
+        return None
+    price, previous = d["f43"], d["f60"]
+    if (min(price, previous) <= 0 or price - previous != d["f169"]
+            or abs(10000 * d["f169"] / previous - d["f170"]) > 1):
+        return None
+    local = market_time("^N225", d["f86"])
+    hhmm = local.hour * 100 + local.minute
+    if local.weekday() >= 5 or not (900 <= hhmm <= 1130 or 1230 <= hhmm <= 1530):
+        return None
+    return local, price / 100, previous / 100, "close" if hhmm == 1530 else "intraday", "Eastmoney 東方財富"
+
+
+def nikkei_warning(url, reason, started):
+    source = "Nikkei" if url == NIKKEI else "Eastmoney"
+    logging.getLogger(__name__).warning("%s ^N225 %s %.0fms", source, reason, (time.monotonic() - started) * 1000)
 
 
 def _naver_url(symbol):
@@ -265,8 +292,29 @@ async def fetch_macro(get_json, symbol, on_fallback=None):
                 request.cancel()
                 await asyncio.gather(request, return_exceptions=True)
     elif symbol == "^N225":
-        html, feeds = await asyncio.gather(read(NIKKEI, timeout=1), market_feeds())
-        official = parse(_nikkei, html)
+        async def spot(url, parser):
+            started = time.monotonic()
+            try:
+                data = await get_json(url, timeout=1.5)
+            except Exception as exc:
+                nikkei_warning(url, type(exc).__name__, started)
+                return None
+            if data is None:  # transport has already logged the failure
+                return None
+            result = parse(parser, data)
+            if not result:
+                nikkei_warning(url, "invalid_quote", started)
+                return None
+            stamp = result[0].timestamp()
+            now = datetime.now(timezone.utc).timestamp()
+            if stamp > now or is_stale(symbol, stamp, result[3], now):
+                nikkei_warning(url, "stale_or_future", started)
+                return None
+            return result
+
+        official, alternate, feeds = await asyncio.gather(
+            spot(NIKKEI, _nikkei), spot(EASTMONEY, _eastmoney), market_feeds())
+        feeds[2].append(alternate)
     else:
         feeds, official = await market_feeds(), None
     return _select(symbol, feeds, official, parse)
