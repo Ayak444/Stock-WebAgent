@@ -280,6 +280,20 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(final.get('refreshing'))
         self.assertEqual(starts, [4.2, 4.2])
 
+    def test_nikkei_final_label_means_tokyo_close_only_after_real_close(self):
+        from macro_feed import _nikkei
+
+        header = ('<header class="idx-header"><h1 class="name">日経平均株価</h1>'
+                  '<span id="datedtime">2026.12.18(大引)</span><span id="current_price">60,400.00</span>'
+                  '<span id="diff">-600</span><span id="rate">-0.98%</span></header>')
+        timestamp, price, previous, session, _ = _nikkei(header)
+        self.assertEqual(timestamp.isoformat(), '2026-12-18T15:30:00+09:00')
+        self.assertEqual((price, previous, session), (60400, 61000, 'close'))
+        for invalid in ('2026.12.18(前引)', '2026.12.21(大引)', '2026.12.21(15:30)',
+                        '2026.12.19(大引)', '2026.12.18(12:15)'):
+            with self.subTest(label=invalid):
+                self.assertIsNone(_nikkei(header.replace('2026.12.18(大引)', invalid)))
+
     async def test_nikkei_validated_and_ranked_against_delayed_feed(self):
         from macro_feed import NIKKEI
 
