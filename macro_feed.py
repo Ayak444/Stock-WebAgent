@@ -127,22 +127,13 @@ def _merge(symbol, candidate, daily, payload, rows, now):
 
 
 async def fetch_macro(get_json, symbol):
-    async def read(url):
+    async def read(url, timeout=2):
         try:
-            return await get_json(url, timeout=2)
+            return await get_json(url, timeout=timeout)
         except Exception:
             return None
 
     yahoo = f"https://query2.finance.yahoo.com/v8/finance/chart/{quote(symbol)}?range=3mo&interval=1d"
-    if symbol == "^TWII":
-        payload, official = await asyncio.gather(read(yahoo), read(TWSE))
-    else:
-        payload, official = await read(yahoo), None
-    daily = macro_quote(payload, symbol)
-    if (not official and daily.get("previous_close") and not daily["stale"]
-            and daily["session"] != "daily"):
-        return daily
-
     def parse(parser, *args):
         try:
             return parser(*args)
@@ -157,26 +148,37 @@ async def fetch_macro(get_json, symbol):
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}?range=1d&interval=5m"
         return parse(_yahoo_asia, await read(url), symbol)
 
-    now = datetime.now(timezone.utc).timestamp()
-    need_history = len(daily.get("history", [])) < 2
-    twse = parse(_twse, official) if official else None
-    if twse and not need_history:
-        merged = parse(_merge, symbol, twse, daily, payload, None, now)
-        if merged and merged.get("previous_close") and not merged["stale"]:
-            return merged
+    async def market_feeds():
+        payload = await read(yahoo)
+        daily = macro_quote(payload, symbol)
+        if daily.get("previous_close") and not daily["stale"] and daily["session"] != "daily":
+            return payload, daily, [], None
 
-    sources = [naver()]
-    if symbol in ("^N225", "^KS11", "^TWII"):
-        sources.append(intraday())
-    if need_history:
-        sources.append(read(base + "/price?pageSize=60&page=1"))
-    candidates = await asyncio.gather(*sources)
-    rows = candidates.pop() if need_history else None
+        sources = [naver()]
+        if symbol in ("^N225", "^KS11", "^TWII"):
+            sources.append(intraday())
+        need_history = len(daily.get("history", [])) < 2
+        if need_history:
+            sources.append(read(base + "/price?pageSize=60&page=1"))
+        candidates = await asyncio.gather(*sources)
+        rows = candidates.pop() if need_history else None
+        return payload, daily, candidates, rows
+
+    # MIS can take longer than the two other requests combined. Give it its
+    # own deadline so a slow exchange never consumes the failover budget.
+    twse = None
+    if symbol == "^TWII":
+        official, feeds = await asyncio.gather(read(TWSE, timeout=4.2), market_feeds())
+        twse = parse(_twse, official)
+    else:
+        feeds = await market_feeds()
+    payload, daily, candidates, rows = feeds
     now = datetime.now(timezone.utc).timestamp()
     best = daily
     for candidate in (twse, *candidates):
         merged = parse(_merge, symbol, candidate, daily, payload, rows, now)
         if merged and merged.get("previous_close") and (
-                not best.get("previous_close") or _stamp(merged) > _stamp(best)):
+                not best.get("previous_close") or _stamp(merged) > _stamp(best)
+                or (candidate is twse and twse and _stamp(merged) == _stamp(best))):
             best = merged
     return best
