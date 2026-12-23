@@ -276,15 +276,44 @@ function renderMarketBoard(container, data) {
   };
 }
 
+let marketBoardVersion = 0;
+
+// One quiet follow-up after the server's bounded refresh. Manual updates,
+// navigation and failed refreshes must leave the user's current view intact.
+function scheduleMarketRefresh(container, previous, version) {
+  const active = () => version === marketBoardVersion && !document.hidden && container.closest('.page.active');
+  setTimeout(async () => {
+    if (!active()) return;
+    try {
+      const result = await apiCall('/macro');
+      if (!active() || result.status !== 'success' || !result.data) return;
+      const data = result.data;
+      for (const [name, prior] of Object.entries(previous)) {
+        const row = data[name];
+        const stamp = homeTimestamp(row?.as_of);
+        if (!row?.available || !row.previous_close || stamp === null || stamp < homeTimestamp(prior?.as_of)) return;
+      }
+      const controls = 'button[data-market], button[data-window]';
+      const index = Array.from(container.querySelectorAll(controls)).indexOf(document.activeElement);
+      renderMarketBoard(container, data);
+      if (index >= 0) container.querySelectorAll(controls)[index]?.focus({preventScroll: true});
+    } catch (_) {
+      // The current board is still usable if the background request fails.
+    }
+  }, 5000);
+}
+
 async function fetchRankings() {
   const container = document.getElementById('rankings-content');
   if (!container || homeMacroLoading) return;
+  const version = ++marketBoardVersion;
   homeMacroLoading = true;
   container.innerHTML = '<p class="home-empty">正在讀取市場指標…</p>';
   try {
     const result = await apiCall('/macro');
     if (!['success', 'partial'].includes(result.status) || !result.data || !Object.keys(result.data).length) { container.textContent = result.message || '市場指標暫時沒有可用資料。'; return; }
     renderMarketBoard(container, result.data);
+    if (Object.values(result.data).some(row => row?.refreshing)) scheduleMarketRefresh(container, result.data, version);
   } catch (_) { container.textContent = '市場指標暫時無法取得，請稍後更新指標。'; }
   finally { homeMacroLoading = false; }
 }
