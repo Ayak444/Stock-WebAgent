@@ -352,3 +352,68 @@ class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
             client.get.return_value.status_code = 403
             self.assertIsNone(await provider._get_json(NIKKEI, timeout=1))
             self.assertIsNone(provider.session)
+
+    async def test_new_nikkei_sources_validate_cash_identity_dates_and_changes(self):
+        import json
+        from macro_feed import _eastmoney, _nikkei_news
+
+        def page(**updates):
+            value = dict(code='N101/T', time='12/30 15:30', value=60600, closeValue=60000,
+                         diff=600, diffPercent=1)
+            data = {'props': {'pageProps': {'page': 'NK225', 'indicatorValue': {**value, **updates}}}}
+            return '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(data) + '</script>'
+
+        with patch('macro_feed.datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat('2027-01-01T00:15:00+09:00')
+            local, price, prior, session, _ = _nikkei_news(page())
+            self.assertEqual(local.isoformat(), '2026-12-30T15:30:00+09:00')
+            self.assertEqual((price, prior, session), (60600, 60000, 'close'))
+            for bad in [dict(code='N101/F'), dict(diff=0), dict(diffPercent=4), dict(time='12/30 12:01')]:
+                self.assertIsNone(_nikkei_news(page(**bad)))
+
+        east = dict(f57='N225', f58='日经225', f107=100, f59=2, f152=2, f43=6030000, f60=6000000,
+                    f86=int(datetime.fromisoformat('2026-12-21T10:37:00+09:00').timestamp()),
+                    f169=30000, f170=50)
+        for bad in [dict(f57='N225F'), dict(f107=99), dict(f59=1), dict(f60=1), dict(f170=90), dict(f43=True)]:
+            self.assertIsNone(_eastmoney(dict(rc=0, data={**east, **bad})))
+
+        from macro_feed import NIKKEI_NEWS, EASTMONEY, NIKKEI
+        for stamp, price in [('10:39', 60600), ('10:35', 60300), ('10:41', 60300)]:
+            started = {}
+            parallel = asyncio.Event()
+
+            async def read(url, timeout):
+                if url not in (NIKKEI_NEWS, EASTMONEY, NIKKEI):
+                    return None
+                started[url] = timeout
+                if len(started) == 3:
+                    parallel.set()
+                await asyncio.wait_for(parallel.wait(), 1)
+                if url == NIKKEI:
+                    raise TimeoutError('private-response-marker')
+                if url == EASTMONEY:
+                    return dict(rc=0, data=east)
+                return page(time='12/21 ' + stamp)
+
+            with self.assertLogs('macro_feed', level='WARNING') as logs:
+                row = await fetch_macro(read, '^N225')
+            self.assertEqual(started, {NIKKEI_NEWS: 1.5, NIKKEI: 1.5, EASTMONEY: .85})
+            self.assertEqual((row['price'], row['previous_close'], row['change']), (price, 60000, price - 60000))
+            self.assertEqual(row['source'], 'Nikkei 日本經濟新聞' if price == 60600 else 'Eastmoney 東方財富')
+            self.assertIn('Nikkei ^N225 TimeoutError', ' '.join(logs.output))
+            self.assertNotRegex(' '.join(logs.output), r'private-response-marker|https?://')
+
+    async def test_nikkei_news_http_failure_logs_only_metadata(self):
+        from async_data_provider import AsyncDataProvider
+        from macro_feed import NIKKEI_NEWS
+        session = Mock()
+        session.get.return_value = AsyncMock()
+        response = session.get.return_value.__aenter__.return_value
+        response.status = 403
+        response.text.return_value = 'private-response-marker'
+        api = AsyncDataProvider(session)
+        with self.assertLogs('macro_feed', level='WARNING') as logs:
+            self.assertIsNone(await api._get_json(NIKKEI_NEWS, 1.5))
+        self.assertRegex(logs.records[0].getMessage(), r'^NikkeiNews \^N225 HTTP_403 \d+ms$')
+        self.assertFalse(session.get.call_args.kwargs['allow_redirects'])
+        response.text.assert_not_called()
