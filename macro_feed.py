@@ -1,0 +1,182 @@
+"""Bounded public quote sources for the eight dashboard instruments."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
+
+from market_provenance import (
+    MARKETS, TW_TZ, finite_number, macro_quote, make_quote, market_time, unavailable_quote,
+)
+
+TWSE = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_t00.tw&json=1&delay=0"
+NAVER = {
+    "^TWII": (".TWII", "TAI"), "^N225": (".N225", "TYO"), "^KS11": ("KOSPI", "KS"),
+    "^GSPC": (".INX", "NYS"), "^SOX": (".SOX", "NSQ"), "^VIX": (".VIX", "WCB"),
+    "TSM": ("TSM", "NYS"), "NVDA": ("NVDA.O", "NSQ"),
+}
+
+
+def _naver_url(symbol):
+    base = "https://m.stock.naver.com/api" if symbol == "^KS11" else "https://api.stock.naver.com"
+    kind = "index" if symbol.startswith("^") else "stock"
+    return f"{base}/{kind}/{NAVER[symbol][0]}"
+
+
+def _twse(data):
+    row = data["msgArray"][0]
+    if data["rtcode"] != "0000" or row["ex"] != "tse" or row["c"] != "t00":
+        return None
+    dt = datetime.strptime(row["d"] + row["t"], "%Y%m%d%H:%M:%S").replace(tzinfo=TW_TZ)
+    if (dt.weekday() >= 5 or dt.hour < 9 or dt.date() != datetime.now(TW_TZ).date()
+            or abs(int(row.get("tlong", dt.timestamp() * 1000)) / 1000 - dt.timestamp()) > 2):
+        return None
+    session = "close" if dt.hour * 100 + dt.minute >= 1330 else "intraday"
+    return dt, finite_number(row["z"], True), finite_number(row["y"], True), session, "TWSE 證交所"
+
+
+def _naver(data, symbol):
+    code, exchange = NAVER[symbol]
+    kind = "index" if symbol.startswith("^") else "stock"
+    if (data["reutersCode"] != code or data["stockEndType"] != kind
+            or data["stockExchangeType"]["code"] != exchange
+            or (kind == "stock" and data["currencyType"]["code"] != "USD")):
+        return None
+    dt = datetime.fromisoformat(data["localTradedAt"])
+    price = finite_number(data["closePrice"], True)
+    delta = finite_number(data["compareToPreviousClosePrice"])
+    ratio = finite_number(data["fluctuationsRatio"])
+    if not dt.tzinfo or not price or delta is None or ratio is None:
+        return None
+    previous = round(price - delta, 2)
+    if previous <= 0 or abs(delta / previous * 100 - ratio) > 0.06:
+        return None
+    session = {"OPEN": "intraday", "CLOSE": "close"}.get(data["marketStatus"])
+    if session:
+        return dt, price, previous, session, "NAVER Finance"
+
+
+def _yahoo_asia(data, symbol):
+    # 1d intraday's previousClose is session-specific on these exchanges.
+    # Never use chartPreviousClose (start of range), or the US extended session.
+    meta = data["chart"]["result"][0]["meta"]
+    zone, currency, _, end = MARKETS[symbol]
+    if (meta["symbol"] != symbol or meta["instrumentType"] != "INDEX"
+            or meta["currency"] != currency or meta["exchangeTimezoneName"] != zone
+            or meta["dataGranularity"] != "5m" or meta["range"] != "1d"):
+        return None
+    dt = market_time(symbol, meta["regularMarketTime"])
+    session = "close" if dt.hour * 100 + dt.minute >= end else "intraday"
+    return (dt, finite_number(meta["regularMarketPrice"], True), finite_number(meta["previousClose"], True),
+            session, "Yahoo Finance 5m")
+
+
+def _stamp(row):
+    return datetime.fromisoformat(row["as_of"]).timestamp() if row.get("available") else 0
+
+
+def _history(symbol, rows, day):
+    points = {}
+    for item in rows[:60] if isinstance(rows, list) else []:
+        try:
+            if item.get("worldIndexSymbol", NAVER[symbol][0]) != NAVER[symbol][0]:
+                continue
+            dt = datetime.fromisoformat(item["localTradedAt"])
+            if not dt.tzinfo:
+                if symbol != "^KS11":
+                    continue
+                dt = dt.replace(hour=15, minute=30, tzinfo=timezone(timedelta(hours=9)))
+            stamp = int(dt.timestamp())
+            date = market_time(symbol, stamp).date()
+            price = finite_number(item["closePrice"], True)
+            if price and 0 < (day - date).days <= 100:
+                points[date] = [stamp, round(price, 2)]
+        except (KeyError, AttributeError, TypeError, ValueError, OSError, OverflowError):
+            continue
+    return [points[d] for d in sorted(points)]
+
+
+def _merge(symbol, candidate, daily, payload, rows, now):
+    if not candidate:
+        return daily
+    dt, price, previous, session, source = candidate
+    ts = dt.timestamp()
+    if not price or not previous or not 0 <= now - ts <= 10 * 86400:
+        return daily
+    day = market_time(symbol, ts).date()
+    stamp = _stamp(daily)
+    daily_day = market_time(symbol, stamp).date() if stamp else None
+    if daily_day:
+        if daily_day > day or (daily_day == day and stamp > ts and daily.get("previous_close")):
+            return daily
+        # Never regress an intraday price just to fill the missing baseline.
+        if daily_day == day and stamp > ts and daily["session"] == "intraday":
+            price, ts, session = daily["price"], stamp, daily["session"]
+            source = f"Yahoo Finance · 前收 {source}"
+
+    points = [p for p in daily.get("history", []) if market_time(symbol, p[0]).date() < day]
+    if not points:
+        points = _history(symbol, rows, day)
+    # Only fill a hole when Yahoo actually supplies that session's date.
+    # Subtracting one calendar day would fabricate bars on holidays.
+    if daily_day == day:
+        timestamps = payload["chart"]["result"][0]["timestamp"]
+        prior = finite_number(timestamps[-2], True) if len(timestamps) >= 2 else None
+        if prior and 0 < ts - prior <= 10 * 86400 and market_time(symbol, prior).date() < day:
+            points = [p for p in points if p[0] < prior]
+            points.append([int(prior), round(previous, 2)])
+    return make_quote(symbol, price, previous, ts, source, points, session, now, fallback=source != "TWSE 證交所")
+
+
+async def fetch_macro(get_json, symbol):
+    async def read(url):
+        try:
+            return await get_json(url, timeout=2)
+        except Exception:
+            return None
+
+    yahoo = f"https://query2.finance.yahoo.com/v8/finance/chart/{quote(symbol)}?range=3mo&interval=1d"
+    if symbol == "^TWII":
+        payload, official = await asyncio.gather(read(yahoo), read(TWSE))
+    else:
+        payload, official = await read(yahoo), None
+    daily = macro_quote(payload, symbol)
+    if (not official and daily.get("previous_close") and not daily["stale"]
+            and daily["session"] != "daily"):
+        return daily
+
+    def parse(parser, *args):
+        try:
+            return parser(*args)
+        except (AttributeError, TypeError, KeyError, ValueError, IndexError, OverflowError, OSError):
+            return None
+
+    base = _naver_url(symbol)
+    async def naver():
+        return parse(_naver, await read(base + "/basic"), symbol)
+
+    async def intraday():
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}?range=1d&interval=5m"
+        return parse(_yahoo_asia, await read(url), symbol)
+
+    now = datetime.now(timezone.utc).timestamp()
+    need_history = len(daily.get("history", [])) < 2
+    twse = parse(_twse, official) if official else None
+    if twse and not need_history:
+        merged = parse(_merge, symbol, twse, daily, payload, None, now)
+        if merged and merged.get("previous_close") and not merged["stale"]:
+            return merged
+
+    sources = [naver()]
+    if symbol in ("^N225", "^KS11", "^TWII"):
+        sources.append(intraday())
+    if need_history:
+        sources.append(read(base + "/price?pageSize=60&page=1"))
+    candidates = await asyncio.gather(*sources)
+    rows = candidates.pop() if need_history else None
+    now = datetime.now(timezone.utc).timestamp()
+    best = daily
+    for candidate in (twse, *candidates):
+        merged = parse(_merge, symbol, candidate, daily, payload, rows, now)
+        if merged and merged.get("previous_close") and (
+                not best.get("previous_close") or _stamp(merged) > _stamp(best)):
+            best = merged
+    return best

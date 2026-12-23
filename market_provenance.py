@@ -1,6 +1,8 @@
 """Shared quote and official institutional provenance for sync/async callers."""
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from zoneinfo import ZoneInfo
 import math
 import re
 import socket
@@ -60,49 +62,76 @@ def finite_number(value, positive=False):
 
 def unavailable_quote(reason="source_unavailable"):
     return {"available": False, "price": None, "change": None, "pct_change": None,
-            "reason": reason, "source": "Yahoo Finance daily chart", "as_of": None}
+            "reason": reason, "source": "Yahoo Finance daily chart", "as_of": None,
+            "previous_close": None, "session": None, "stale": False, "fallback": False}
 
 
-# These three exchanges have fixed UTC offsets and may publish a quote
-# before filling in the final daily close. Do not infer one for other markets.
-_INDEX_EXCHANGES = {
-    "^TWII": ("Asia/Taipei", 28800),
-    "^N225": ("Asia/Tokyo", 32400),
-    "^KS11": ("Asia/Seoul", 32400),
+# Session boundaries in the exchange's own timezone (including US DST).
+# A daily candle timestamp identifies a session, not the time of its close.
+MARKETS = {
+    "^TWII": ("Asia/Taipei", "TWD", 900, 1330),
+    "^N225": ("Asia/Tokyo", "JPY", 900, 1530),
+    "^KS11": ("Asia/Seoul", "KRW", 900, 1530),
+    "^VIX": ("America/Chicago", "USD", 315, 1515),
+    **{s: ("America/New_York", "USD", 930, 1600) for s in ("TSM", "NVDA", "^GSPC", "^SOX")},
 }
+
+
+def market_time(symbol, ts):
+    return datetime.fromtimestamp(ts, ZoneInfo(MARKETS[symbol][0]))
+
+
+def is_stale(symbol, stamp, session, now):
+    """Conservative on exchange holidays. Retain the true timestamp and flag a possible lag."""
+    local = market_time(symbol, now)
+    quoted = market_time(symbol, stamp)
+    expected = local.date()
+    if local.hour * 100 + local.minute < MARKETS[symbol][2]:
+        expected -= timedelta(days=1)
+    while expected.weekday() >= 5:
+        expected -= timedelta(days=1)
+    if quoted.date() < expected:
+        return True
+    if session == "intraday":
+        # The Tokyo lunch recess is not an outage.
+        if symbol == "^N225" and 1130 <= local.hour * 100 + local.minute < 1300 and quoted.hour == 11:
+            return False
+        return now - stamp > 1800
+    return False
+
+
+def make_quote(symbol, price, previous, ts, source, history, session, now, fallback=False):
+    # Round the published inputs before subtraction. Daily float32 samples
+    # (e.g. SOX) otherwise disagree with the two-decimal amounts shown.
+    price = float(Decimal(str(price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    previous = round(previous, 2) if previous else None
+    if price <= 0:
+        return unavailable_quote("invalid_quote")
+    change = round(price - previous, 2) if previous else None
+    return {"available": True, "price": price, "history": history[-59:] + [[int(ts), price]],
+            "previous_close": previous or None, "change": change,
+            "pct_change": round(change / previous * 100, 2) if previous else None,
+            "reason": None if previous else "previous_quote_unavailable",
+            "source": source, "as_of": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+            "session": session, "fallback": fallback,
+            "stale": is_stale(symbol, ts, session, now) if symbol in MARKETS else False}
 
 
 def _positive_quote_number(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _regular_index_quote(meta, expected_symbol, timestamps, closes, now):
-    exchange = _INDEX_EXCHANGES.get(expected_symbol)
-    if not exchange or not isinstance(meta, dict):
+def _regular_quote(meta, symbol, bar_ts, now):
+    if symbol not in MARKETS or not isinstance(meta, dict):
         return None
-    zone, offset = exchange
-    if (meta.get("symbol") != expected_symbol or meta.get("instrumentType") != "INDEX"
-            or meta.get("dataGranularity") != "1d" or meta.get("gmtoffset") != offset
-            or meta.get("exchangeTimezoneName", zone) != zone):
+    price, ts = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
+    if not all(_positive_quote_number(v) for v in (price, ts, bar_ts)) or not bar_ts <= ts <= now:
         return None
-    price = meta.get("regularMarketPrice")
-    ts = meta.get("regularMarketTime")
-    bar_ts = timestamps[-1]
-    if not all(_positive_quote_number(value) for value in (price, ts, bar_ts)):
+    local = market_time(symbol, ts)
+    if (meta.get("gmtoffset") != local.utcoffset().total_seconds()
+            or market_time(symbol, bar_ts).date() != local.date()):
         return None
-    if not bar_ts <= ts <= now:
-        return None
-    exchange_tz = timezone(timedelta(seconds=offset))
-    day = datetime.fromtimestamp(ts, exchange_tz).date()
-    if datetime.fromtimestamp(bar_ts, exchange_tz).date() != day:
-        return None
-    previous = None
-    if len(closes) > 1:
-        prior_ts = timestamps[-2]
-        if (_positive_quote_number(closes[-2]) and _positive_quote_number(prior_ts)
-                and prior_ts < bar_ts and datetime.fromtimestamp(prior_ts, exchange_tz).date() < day):
-            previous = closes[-2]
-    return price, ts, previous
+    return price, ts
 
 
 def macro_quote(payload, expected_symbol=None):
@@ -112,6 +141,15 @@ def macro_quote(payload, expected_symbol=None):
         timestamps = chart['timestamp']
         if not closes or not timestamps or len(closes) != len(timestamps):
             return unavailable_quote("missing_quote")
+        meta = chart.get("meta") or {}
+        symbol = expected_symbol
+        if symbol in MARKETS:
+            zone, currency, _, _ = MARKETS[symbol]
+            kind = "INDEX" if symbol.startswith("^") else "EQUITY"
+            if (meta.get("symbol") != symbol or meta.get("currency", currency) != currency
+                    or meta.get("instrumentType") != kind or meta.get("dataGranularity") != "1d"
+                    or meta.get("exchangeTimezoneName", zone) != zone):
+                return unavailable_quote("invalid_instrument")
         price = finite_number(closes[-1], positive=True)
         ts = finite_number(timestamps[-1], positive=True)
         if ts is None or (price is None and closes[-1] is not None):
@@ -119,33 +157,33 @@ def macro_quote(payload, expected_symbol=None):
         now = datetime.now(timezone.utc).timestamp()
         if not 0 <= now - ts <= 10 * 86400:
             return unavailable_quote("stale_or_future_quote")
-        if closes[-1] is None:
-            fallback = _regular_index_quote(chart.get("meta"), expected_symbol, timestamps, closes, now)
-            if fallback is None:
-                return unavailable_quote("invalid_quote")
-            price, ts, previous = fallback
+        session = "daily"
+        source = "Yahoo Finance daily chart"
+        regular = _regular_quote(meta, symbol, timestamps[-1], now)
+        if regular and (price is None or abs(regular[0] - price) <= 0.01):
+            price, ts = regular
+            local = market_time(symbol, ts)
+            session = "close" if local.hour * 100 + local.minute >= MARKETS[symbol][3] else "intraday"
             source = "Yahoo Finance 一般交易時段報價"
-        else:
-            previous = finite_number(closes[-2], positive=True) if len(closes) > 1 else None
-            source = "Yahoo Finance daily chart"
-        change = price - previous if previous is not None else None
-        # Keep a bounded, ordered series from this very response. The current
-        # point may be a validated regular-session quote rather than a close.
+        elif price is None:
+            return unavailable_quote("invalid_quote")
+
+        previous = finite_number(closes[-2], positive=True) if len(closes) > 1 else None
+        if symbol in MARKETS and previous:
+            prior = finite_number(timestamps[-2], positive=True)
+            if (not prior or not 0 < ts - prior <= 10 * 86400
+                    or market_time(symbol, prior).date() >= market_time(symbol, ts).date()):
+                previous = None
         history = []
         for raw_ts, raw_close in zip(timestamps[-60:-1], closes[-60:-1]):
             stamp = finite_number(raw_ts, positive=True)
             close = finite_number(raw_close, positive=True)
             if (stamp and close and 0 < ts - stamp <= 100 * 86400
-                    and (not history or stamp > history[-1][0])):
+                    and (not history or stamp > history[-1][0])
+                    and (symbol not in MARKETS or market_time(symbol, stamp).date() < market_time(symbol, ts).date())):
                 history.append([int(stamp), round(close, 2)])
-        history.append([int(ts), round(price, 2)])
-        return {"available": True, "price": round(price,2), "history": history,
-                "change": round(change,2) if change is not None else None,
-                "pct_change": round(change / previous * 100,2) if previous else None,
-                "reason": None if previous else "previous_quote_unavailable",
-                "source": source,
-                "as_of": datetime.fromtimestamp(ts, timezone.utc).isoformat()}
-    except (TypeError, ValueError, KeyError, IndexError, OverflowError):
+        return make_quote(symbol, price, previous, ts, source, history, session, now)
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError, OSError, InvalidOperation):
         return unavailable_quote("invalid_response")
 
 

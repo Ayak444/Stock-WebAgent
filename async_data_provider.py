@@ -10,8 +10,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List, Tuple
 import json
 from cache_layer import cache_manager
-from market_provenance import macro_quote, unavailable_quote, institutional_provider
+from macro_feed import fetch_macro
+from market_provenance import unavailable_quote, institutional_provider
 
+_macro_refresh = asyncio.Lock()
 TW_TZ = timezone(timedelta(hours=8))
 
 HEADERS = {
@@ -71,53 +73,44 @@ class AsyncDataProvider:
         並行獲取多個總體經濟指標
         返回：{指標名稱: {price, change, pct_change}}
         """
-        # 檢查緩存
-        cached = cache_manager.memory_cache.get("macro_indices")
-        if cached:
-            return cached
-        
-        result = {}
-        tickers = {
-            "^TWII": "台灣加權",
-            "^SOX": "費城半導體",
-            "^GSPC": "S&P 500",
-            "TSM": "台積電 ADR",
-            "NVDA": "輝達",
-            "^N225": "日經 225",
-            "^KS11": "韓國綜合",
-            "^VIX": "VIX 恐慌"
-        }
-        
-        # 並行請求
-        tasks = [
-            self._fetch_macro_symbol(symbol, name)
-            for symbol, name in tickers.items()
-        ]
-        responses = await asyncio.gather(*tasks, return_exceptions=True)
-        
-        for symbol, name in tickers.items():
-            result[name] = unavailable_quote()
-        
-        for idx, (symbol, name) in enumerate(tickers.items()):
-            if idx < len(responses) and isinstance(responses[idx], dict):
-                result[name] = responses[idx]
-        
-        # 緩存 5 分鐘
-        cache_manager.memory_cache.set("macro_indices", result, ttl_seconds=300)
-        return result
-    
+        cache = cache_manager.memory_cache
+        # Providers are short lived, but the cache and refresh lock are shared.
+        async with _macro_refresh:
+            cached = cache.get("macro_indices")
+            if cached:
+                return cached
+            tickers = {
+                "^TWII": "台灣加權", "^SOX": "費城半導體", "^GSPC": "S&P 500",
+                "TSM": "台積電 ADR", "NVDA": "輝達", "^N225": "日經 225",
+                "^KS11": "韓國綜合", "^VIX": "VIX 恐慌",
+            }
+            responses = await asyncio.gather(*(
+                self._fetch_macro_symbol(symbol, name) for symbol, name in tickers.items()
+            ), return_exceptions=True)
+            result = {}
+            ttl = 45
+            for (symbol, name), response in zip(tickers.items(), responses):
+                row = response if isinstance(response, dict) else unavailable_quote()
+                key = "macro_good:" + symbol
+                old = cache.get(key)
+                if old and (not row.get("available") or old["as_of"] > row["as_of"]
+                            or (not row.get("previous_close") and old["as_of"] == row["as_of"])):
+                    row = dict(old, stale=True, fallback=True)
+                elif row.get("previous_close") and not row.get("stale"):
+                    cache.set(key, row, ttl_seconds=3600)
+                if row.get("stale") or not row.get("previous_close"):
+                    ttl = 15
+                result[name] = row
+            cache.set("macro_indices", result, ttl_seconds=ttl)
+            return result
+
     async def _fetch_macro_symbol(self, symbol: str, name: str) -> Dict:
-        """獲取單個宏觀指標"""
+        """Keep the full refresh bounded even during DNS/provider outages."""
         try:
-            url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?range=3mo&interval=1d"
-            data = await self._get_json(url, timeout=8)
-            
-            return macro_quote(data, expected_symbol=symbol)
-        except Exception as e:
-            print(f"獲取 {symbol} 失敗: {e}")
-        
-        return unavailable_quote()
-    
+            return await asyncio.wait_for(fetch_macro(self._get_json, symbol), timeout=4.5)
+        except asyncio.TimeoutError:
+            return unavailable_quote("deadline")
+
     async def get_stock_history(self, ticker: str, days: int = 180) -> pd.DataFrame:
         from market_routing import market_router
         return await market_router.history(self._get_json, ticker, days)
