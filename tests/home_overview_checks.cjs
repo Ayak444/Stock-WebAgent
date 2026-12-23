@@ -55,6 +55,18 @@ const count = (text, pattern) => (text.match(pattern) || []).length;
   const missing = context.homeIndicatorHtml('<img src=x>', {price: null, change: 0, pct_change: 0});
   assert.match(missing, /&lt;img src=x&gt;/); assert.match(missing, /行情暫缺/); assert.doesNotMatch(missing, /0\.00|<img/);
   const macro = Object.fromEntries(['台積電 ADR', '輝達 NVDA', '日經 225', '韓國綜合', '台灣加權', '費城半導體', 'S&P 500', 'VIX 恐慌'].map(name => [name, {price: 100, change: 1, pct_change: 1, history: Array.from({length:60}, (_, i) => [1700000000 + i * 86400, 41 + i]), as_of: '2025-01-01', source: 'fixture'}]));
+  const seed = el('initial-macro');
+  for (const invalid of ['', '{', 'null', '{"one":1}']) {
+    seed.textContent = invalid;
+    assert.equal(context.initialMarketData(), null);
+  }
+  seed.textContent = JSON.stringify(macro);
+  await context.fetchRankings();
+  assert.deepEqual(calls, []);
+  assert.equal(count(el('rankings-content').innerHTML, /class="quote-tile"/g), 8);
+  assert.equal(count(el('rankings-content').innerHTML, /<polyline/g), 9);
+  // A manual update must ignore the embedded snapshot even if it remains in the DOM.
+  seed.textContent = JSON.stringify(Object.fromEntries(Object.keys(macro).map(name => [name, {}])));
   responses['/macro'] = {status: 'success', data: macro};
   await context.fetchRankings();
   const indicatorMarkup = el('rankings-content').innerHTML;

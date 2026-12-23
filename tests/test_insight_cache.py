@@ -44,9 +44,24 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     stopped.set()
 
+            workers = set()
+
+            async def worker(name):
+                workers.add(name)
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    workers.remove(name)
+
+            async def macro(provider, ready):
+                ready.set()
+                await worker("macro")
+
             cache = Mock(maintain=maintain, get=AsyncMock(return_value=None))
             with self.subTest(marker=marker), patch.dict(os.environ, marker, clear=True), \
                     patch.object(insights_api, "overview_cache", cache), \
+                    patch.object(main, "maintain_macro", macro), \
+                    patch.object(main.us_market_calendar, "maintain", lambda: worker("calendar")), \
                     patch.object(main, "warm_heatmap", Mock()), \
                     patch.object(main, "get_async_provider", AsyncMock()), \
                     patch.object(main, "initialize_websocket_system", AsyncMock()), \
@@ -58,7 +73,9 @@ class OverviewTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                     self.assertEqual(started.is_set(), bool(marker))
                     self.assertEqual(cache.get.await_count, int(bool(marker)))
+                    self.assertEqual(workers, {"macro", "calendar"} if marker else set())
                 self.assertEqual(stopped.is_set(), bool(marker))
+                self.assertFalse(workers)
 
     async def test_render_startup_deadline_does_not_cancel_live_refresh(self):
         import main
