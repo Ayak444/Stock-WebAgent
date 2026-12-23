@@ -94,16 +94,17 @@ async function renderKlineChart(res, displayName, request, frame, overlays, char
   const chartDom = document.getElementById('kline-chart');
   if (klineChart) klineChart.dispose();
   klineChart = charts.init(chartDom, 'dark');
+  const status = klineSessionStatus(days.at(-1).date, res);
   const bars = klineBars(days, frame);
   currentKlineData = {
     days, frame, overlays, lines: [], drawing: false, anchor: null,
-    bars, cursor: bars.length - 1
+    bars, provisional: Boolean(status), cursor: bars.length - 1
   };
   title.textContent = displayName + ' · K 線圖';
   mountKlineTools(title, chartDom);
   const basis = res.route?.price_basis === 'unadjusted_daily' ? ' · 未還原權息' : '';
   document.getElementById('kline-meta').textContent =
-    `${days[0].date} 至 ${days.at(-1).date} · ${source || '來源未提供'}${basis}${res.from_cache ? ' · 快取' : ''}`;
+    `${days[0].date} 至 ${days.at(-1).date}${status} · ${source || '來源未提供'}${basis}${res.from_cache ? ' · 快取' : ''}`;
   updateSubChart(true);
   resizeWorkspaceCharts();
 }
@@ -125,6 +126,16 @@ function klineSessions(res) {
     days.push({...c, date, start: date, volume: v.value});
   }
   return days;
+}
+
+// A bar timestamp identifies the session day, not the time of the last trade.
+function klineSessionStatus(day, res, now = Date.now()) {
+  const taipei = new Date(now + 8 * 3600000).toISOString();
+  if (day !== taipei.slice(0, 10)) return '';
+  const clock = taipei.slice(11, 16);
+  if (clock >= '09:00' && clock < '13:30') return ' · 盤中，尚未收盤';
+  const official = ['twse', 'tpex'].includes(res.route?.source);
+  return clock >= '13:30' && official && !res.from_cache ? '' : ' · 今日收盤待確認';
 }
 
 function klineBars(days, frame) {
@@ -254,7 +265,7 @@ function mountKlineTools(title, chartDom) {
     }
   });
   chartDom.tabIndex = 0;
-  chartDom.setAttribute('aria-label', 'K 線圖，用左右方向鍵選取，畫線時按 Enter 標記收盤價');
+  chartDom.setAttribute('aria-label', 'K 線圖，用左右方向鍵選取，畫線時按 Enter 標記所選 K 棒價格');
   chartDom.onkeydown = event => {
     const state = currentKlineData;
     if (!state) return;
@@ -305,9 +316,10 @@ function showKlineBar(i) {
   state.cursor = i;
   const date = bar.start === bar.date ? bar.date : bar.start + ' 至 ' + bar.date;
   const strip = document.getElementById('kline-readout');
+  const label = state.provisional && i === state.bars.length - 1 ? '暫報' : '收';
   strip.dataset.direction = bar.close >= bar.open ? 'up' : 'down';
   strip.innerHTML = `<time>${date}</time><span>開 ${fmt(bar.open)}</span><span>高 ${fmt(bar.high)}</span>
-    <span>低 ${fmt(bar.low)}</span><strong>收 ${fmt(bar.close)}</strong><span>量 ${fmt(bar.volume, 0)} 股</span>`;
+    <span>低 ${fmt(bar.low)}</span><strong>${label} ${fmt(bar.close)}</strong><span>量 ${fmt(bar.volume, 0)} 股</span>`;
 }
 async function renderKlineSignals(ticker, displayName, request) {
   const sigRes = await apiCall('/analyze', 'POST', { targets: [{ id: ticker, name: '', type: '台股', cost: 0, shares: 0 }] });

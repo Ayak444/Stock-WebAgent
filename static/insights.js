@@ -25,7 +25,7 @@ async function fetchMarketInsights(force = false) {
   const data = res.data || {};
   const industries = data.industries || {};
   const industryItems = industries.items || [];
-  document.getElementById('industry-as-of').textContent = industries.as_of ? `${industries.as_of} · ${industries.market || ''}` : '資料暫缺';
+  document.getElementById('industry-as-of').textContent = industries.as_of ? `${industries.as_of} 收盤 · ${industries.market || ''}` : '資料暫缺';
   if (industryItems.length) {
     industriesBox.innerHTML = `<div style="overflow-x:auto"><table class="data-table">
       <thead><tr><th>#</th><th>產業</th><th style="text-align:right">平均漲跌幅</th></tr></thead>
@@ -191,7 +191,19 @@ const marketWindows = [5, 22, 60];
 let marketDays = 22;
 let selectedMarket = '台灣加權';
 
-function marketPlot(points, full) {
+// Daily bars identify an exchange date. A US close can be the next day in Taipei.
+function marketDateLabel(name, value) {
+  const stamp = homeTimestamp(value);
+  if (stamp === null) return '日期未提供';
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const timeZone = name === '台灣加權' ? 'Asia/Taipei' : name === '日經 225' ? 'Asia/Tokyo'
+    : name === '韓國綜合' ? 'Asia/Seoul' : 'America/New_York';
+  return new Intl.DateTimeFormat('zh-TW', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(stamp);
+}
+
+function marketPlot(points, full, name) {
   if (points.length < 2) return '<span class="macro-empty">走勢資料不足</span>';
   const values = points.map(pair => pair[1]);
   const low = Math.min(...values), high = Math.max(...values);
@@ -204,7 +216,7 @@ function marketPlot(points, full) {
   const svg = `<svg aria-hidden="true" viewBox="0 0 600 200" preserveAspectRatio="none">${grid}
     <polyline points="${line}" stroke="currentColor" stroke-width="${full ? 2.4 : 1.5}" fill="none" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>`;
   if (!full) return svg;
-  return `${svg}<span class="macro-axis"><span>${homeDateLabel(points[0][0]).split(' ')[0]}</span>
+  return `${svg}<span class="macro-axis"><span>${marketDateLabel(name, points[0][0])}</span>
     <span>低 ${fmt(low)}　高 ${fmt(high)}</span><span>${points.length} 筆</span></span>`;
 }
 
@@ -216,14 +228,26 @@ function homeIndicatorHtml(name, value, index = 0, full = false) {
   const trend = available && change > 0 ? 'gain' : available && change < 0 ? 'loss' : '';
   const points = available && Array.isArray(val.history) ? val.history.slice(-marketDays).filter(pair =>
     Array.isArray(pair) && homeTimestamp(pair[0]) && Number.isFinite(pair[1]) && pair[1] > 0) : [];
-  const provenance = escapeRoutingText(homeDateLabel(val.as_of) + '　' + (val.source || '來源未提供')
-    + (!available ? '；行情暫缺' : change === null || percent === null ? '；缺少可比較的前值' : ''));
+  const previous = homeFinite(val.previous_close);
+  const prior = available && previous > 0 ? '前收 ' + fmt(previous) : '前收暫缺';
+  const day = marketDateLabel(name, val.as_of);
+  const session = !available ? '行情暫缺' : val.session === 'intraday' ? '盤中' : val.session === 'close' ? '收盤' : '日線';
+  const state = [val.stale && '舊資料', session, val.fallback && '備援'].filter(Boolean).join(' · ');
+  const time = available && ['intraday', 'close'].includes(val.session) && day !== '日期未提供' && day !== val.as_of
+    ? homeDateLabel(val.as_of) : '';
+  const shortDay = day.replace(/^\d{4}[/-]/, '');
+  const clock = val.session === 'intraday' && time ? ' ' + time.split(' ')[1] : '';
+  const provenance = escapeRoutingText([
+    state, day === '日期未提供' ? day : '交易日 ' + day, time.replace(day + ' ', ''), val.source || '來源未提供',
+    available && (change === null || percent === null) && '漲跌暫缺'
+  ].filter(Boolean).join(' · '));
   const figures = `<strong>${available ? fmt(price) : '—'}</strong><span class="quote-change ${trend}">${signed(change)} <span>${signed(percent)}${available && percent !== null ? '%' : ''}</span></span>`;
-  if (!full) return `<button class="quote-tile" data-market="${index}" aria-pressed="${name === selectedMarket}" title="${provenance}">
-    <span>${escapeRoutingText(name)}</span>${figures}<span class="spark ${trend}">${marketPlot(points, false)}</span></button>`;
+  if (!full) return `<button class="quote-tile" data-market="${index}" aria-pressed="${name === selectedMarket}" title="${prior} · ${provenance}">
+    <span>${escapeRoutingText(name)}</span>${figures}<span class="spark ${trend}">${marketPlot(points, false, name)}</span>
+    <span class="quote-stamp">${state}${available ? ' · ' + shortDay + clock : ''}</span></button>`;
   const ranges = marketWindows.map((days, i) => `<button data-window="${days}" aria-pressed="${days === marketDays}">${['近週','近月','近季'][i]}</button>`).join('');
   return `<section class="macro-focus"><div class="macro-tools"><h4>${escapeRoutingText(name)}</h4><div>${ranges}</div></div>
-    ${figures}<div class="macro-plot">${marketPlot(points, true)}</div>
+    ${figures}<span class="quote-stamp">${prior}</span><div class="macro-plot">${marketPlot(points, true, name)}</div>
     <p>${provenance}</p></section>`;
 }
 
@@ -235,7 +259,7 @@ function renderMarketBoard(container, data) {
     container.innerHTML = `<div class="market-board">
       ${homeIndicatorHtml(selectedMarket, quotes[selected], selected, true)}
       <div class="quote-grid">${names.map((name, i) => homeIndicatorHtml(name, quotes[i], i)).join('')}</div></div>
-      <p class="read-meta">選取指標查看走勢與資料來源。近週、近月、近季最多顯示 5、22、60 筆日線，漲跌為單日變動。各市場日期可能不同，並非即時報價。</p>`;
+      <p class="read-meta">日期依各市場交易日，報價時間換算為台北時間。選取指標查看前收與資料來源。近週、近月、近季最多顯示 5、22、60 筆日線，漲跌為單日變動。各市場日期可能不同，並非即時報價。</p>`;
   }
   render();
   container.onclick = event => {
@@ -259,7 +283,7 @@ async function fetchRankings() {
   container.innerHTML = '<p class="home-empty">正在讀取市場指標…</p>';
   try {
     const result = await apiCall('/macro');
-    if (result.status !== 'success' || !result.data || !Object.keys(result.data).length) { container.textContent = result.message || '市場指標暫時沒有可用資料。'; return; }
+    if (!['success', 'partial'].includes(result.status) || !result.data || !Object.keys(result.data).length) { container.textContent = result.message || '市場指標暫時沒有可用資料。'; return; }
     renderMarketBoard(container, result.data);
   } catch (_) { container.textContent = '市場指標暫時無法取得，請稍後更新指標。'; }
   finally { homeMacroLoading = false; }

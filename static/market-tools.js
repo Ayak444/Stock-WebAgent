@@ -166,7 +166,7 @@ const activateMarketPage = (() => {
       (!industry || row.industry === industry) && Number.isFinite(row[weight]) && row[weight] > 0);
     stocks = matching.sort((a, b) => b[weight] - a[weight]).slice(0, Number(by('heat-size').value)).map(row => ({...row, area:row[weight]}));
     const dates = (currentMap.base_date ? currentMap.base_date + ' 至 ' : '') + currentMap.as_of;
-    by('heat-status').textContent = (currentMap.partial ? '資料不完整 · ' : '') + dates + '　' +
+    by('heat-status').textContent = (currentMap.partial ? '資料不完整 · ' : '') + dates + ' 收盤　' +
       (stocks.length ? '顯示 ' + stocks.length + ' / ' + matching.length + ' 檔' : '沒有符合的股票，請調整篩選。');
     const counts = Object.entries(currentMap.coverage?.counts || {}).map(([key, n]) => key + ' ' + n + ' 檔').join('、');
     const missing = stocks.filter(row => !Number.isFinite(row.change_pct)).length;

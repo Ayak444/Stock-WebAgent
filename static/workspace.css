@@ -92,7 +92,7 @@ body,.app .content { background:var(--navy); color:var(--paper); font-variant-nu
 .market-board .gain { color:var(--red-400) }
 .market-board .loss { color:var(--green-400) }
 .macro-plot { display:flex; flex:1; flex-direction:column; justify-content:center; gap:8px; color:var(--accent); margin:8px 0 }
-.macro-axis,.macro-focus p,.macro-empty { color:var(--ink); font-size:12px; line-height:1.6 }
+.macro-axis,.macro-focus p,.macro-empty,.quote-stamp { overflow-wrap:anywhere; color:var(--ink); font-size:12px; line-height:1.6 }
 .market-board svg { width:100%; height:100%; display:block }
 .macro-plot svg { height:150px; flex:1 }
 .quote-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; background:var(--rule); border:1px solid var(--rule); border-radius:10px; overflow:hidden }
@@ -102,7 +102,7 @@ body,.app .content { background:var(--navy); color:var(--paper); font-variant-nu
 .market-board button:focus-visible { outline-offset:-3px; outline-color:var(--gold) }
 .quote-change { display:flex; gap:4px 8px; flex-wrap:wrap; font-size:14px; line-height:1.5 }
 .quote-tile .quote-change { font-size:12px; gap:0 4px }
-.spark { display:block; width:100%; height:50px; margin-top:8px }
+.spark { display:block; width:100%; height:44px; margin-top:auto }
 .industry-meter { display:block; width:100%; height:8px; background:var(--rule); margin:8px 0 4px }
 .industry-meter span { display:block; height:100%; background:var(--red-400) }
 .industry-meter .loss { background:var(--green-400) }
