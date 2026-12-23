@@ -33,7 +33,7 @@ def _twse(data):
     return dt, finite_number(row["z"], True), finite_number(row["y"], True), session, "TWSE 證交所"
 
 
-def _naver(data, symbol):
+def _naver(data, symbol, rows=None):
     code, exchange = NAVER[symbol]
     kind = "index" if symbol.startswith("^") else "stock"
     if (data["reutersCode"] != code or data["stockEndType"] != kind
@@ -42,6 +42,28 @@ def _naver(data, symbol):
         return None
     dt = datetime.fromisoformat(data["localTradedAt"])
     price = finite_number(data["closePrice"], True)
+    if kind == "stock" and data["marketStatus"] == "PREOPEN":
+        # The basic feed resets both changes to zero before the next open.
+        # Pair its instrument and price with two completed US sessions.
+        if not dt.tzinfo or not price or not isinstance(rows, list) or len(rows) < 2:
+            return None
+        closes = []
+        for row in rows[:2]:
+            traded = datetime.fromisoformat(row["localTradedAt"])
+            close = finite_number(row["closePrice"], True)
+            if (not traded.tzinfo or not close or row["stockExchangeType"]["code"] != exchange
+                    or row.get("reutersCode", code) != code):
+                return None
+            local = market_time(symbol, traded.timestamp())
+            if local.weekday() >= 5 or (local.hour, local.minute) != (16, 0):
+                return None
+            closes.append((local, close))
+        (latest, current), (prior, previous) = closes
+        if (current != price or not 0 < (latest.date() - prior.date()).days <= 10
+                or not timedelta() <= dt - latest <= timedelta(days=5)
+                or finite_number(rows[0]["compareToPreviousClosePrice"]) != round(current - previous, 2)):
+            return None
+        return latest, current, previous, "close", "NAVER Finance"
     delta = finite_number(data["compareToPreviousClosePrice"])
     ratio = finite_number(data["fluctuationsRatio"])
     if not dt.tzinfo or not price or delta is None or ratio is None:
@@ -148,8 +170,6 @@ async def fetch_macro(get_json, symbol):
             return None
 
     base = _naver_url(symbol)
-    async def naver():
-        return parse(_naver, await read(base + "/basic"), symbol)
 
     async def intraday():
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}?range=1d&interval=5m"
@@ -168,13 +188,15 @@ async def fetch_macro(get_json, symbol):
         if not need_history and daily.get("previous_close") and not daily["stale"] and daily["session"] != "daily":
             return payload, daily, [], None
 
-        sources = [naver()]
+        sources = [read(base + "/basic")]
         if symbol in ("^N225", "^KS11", "^TWII"):
             sources.append(intraday())
+        need_history = need_history or symbol in ("TSM", "NVDA")
         if need_history:
             sources.append(read(base + "/price?pageSize=60&page=1"))
         candidates = await asyncio.gather(*sources)
         rows = candidates.pop() if need_history else None
+        candidates[0] = parse(_naver, candidates[0], symbol, rows)
         return payload, daily, candidates, rows
 
     # MIS can take longer than the two other requests combined. Give it its
