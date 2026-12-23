@@ -143,6 +143,46 @@ async function offlineChecks() {
   assert.equal(intercept('/', 'cors'), undefined);
   assert.equal(intercept('/', 'navigate', 'POST'), undefined);
   assert.equal(await intercept('/'), '/static/offline.html');
+  assert.equal(intercept('/?account=1'), undefined);
+  assert.equal(intercept('/macro'), undefined);
+  const boardURL = origin + '/public-board.html';
+  const now = 1800000000000;
+  worker.Date = {now: () => now};
+  worker.AbortSignal = {timeout: () => ({})};
+  const response = (extra = {}) => {
+    const values = {'X-Board-Time': now / 1000, 'X-Board-Copy': '1', 'Content-Type': 'text/html',
+                    'Vary': 'Accept-Encoding, X-Board-Copy, Cookie, Authorization', ...extra};
+    return {url: boardURL, type: 'basic', status: 200, headers: {get: key => values[key]}};
+  };
+  const valid = response();
+  worker.self.clients.claim = () => {};
+  worker.caches.keys = async () => ['market-public-board-v0', 'market-public-board-v1', 'other'];
+  events.activate({waitUntil: p => { migration = p; }});
+  await migration;
+  assert.deepEqual(removed, ['market-offline-v1', 'market-public-board-v0']);
+  const puts = [], expired = [], reads = [];
+  cache.put = (key, data) => puts.push([key, data]);
+  cache.delete = key => expired.push(key.url);
+  const save = async data => {
+    worker.fetch = async key => {reads.push(key); return data;};
+    let done;
+    events.message({data: 'refresh-public-board', waitUntil: p => {done = p;}});
+    await done;
+  };
+  for (const bad of [response({Vary:'*'}), response({'Cache-Control':'private'}),
+      response({'Cache-Control':'no-store'}), response({'X-Board-Copy':null}),
+      {...valid, url: origin + '/login'}, {...valid, redirected:true}, {...valid, status:503}]) await save(bad);
+  assert.equal(puts.length, 0);
+  await save(valid);
+  assert.equal(puts.length, 1);
+  assert.ok(reads.every(k => k.url === boardURL && k.options.credentials === 'omit'));
+  assert.equal(puts[0][0], reads.at(-1));
+  cache.match = key => key.options.headers['X-Board-Copy'] === '1' ? valid : null;
+  worker.fetch = async () => 'network';
+  assert.equal(await intercept('/'), valid);
+  cache.match = () => response({'X-Board-Time':now / 1000 - 21600});
+  assert.equal(await intercept('/'), 'network');
+  assert.deepEqual(expired, [boardURL]);
 }
 
 Promise.all([compareChecks(), offlineChecks()]).catch(error => {

@@ -28,6 +28,27 @@ class FirstVisit(unittest.IsolatedAsyncioTestCase):
         self.cache = MemoryCache()
         self.enterContext(patch.object(feeds.cache_manager, "memory_cache", self.cache))
 
+    def test_public_board_requires_anonymous_copy_request(self):
+        import main
+
+        def read(query="", **headers):
+            return main.public_board(Mock(headers=Headers(headers), url=Mock(query=query)))
+
+        flag = {"x-board-copy": "1"}
+        for params in ({}, dict(flag, query="q=1"), dict(flag, cookie="test"), dict(flag, authorization="test")):
+            denied = read(**params)
+            self.assertEqual(denied.status_code, 403)
+            self.assertEqual(denied.headers["cache-control"], "no-store")
+        self.assertEqual(read(**flag).status_code, 503)
+        self.board["台灣加權"]["unexpected"] = "not-for-cache"
+        with patch.object(main, "cached_macro_snapshot", return_value=self.board):
+            copy = read(**flag)
+        self.assertEqual(copy.status_code, 200)
+        self.assertNotIn(b"not-for-cache", copy.body)
+        self.assertIn(f'data-copied-at="{copy.headers["x-board-time"]}"'.encode(), copy.body)
+        self.assertEqual(set(copy.headers["vary"].lower().split(", ")),
+                         {"accept-encoding", "x-board-copy", "cookie", "authorization"})
+
     def test_only_complete_fresh_market_board_embedded(self):
         self.assertIsNone(feeds.cached_macro_snapshot())
         self.cache.set("macro_indices", self.board)
