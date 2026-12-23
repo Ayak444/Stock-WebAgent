@@ -23,7 +23,8 @@ from static_assets import StaticAssets
 # 新的核心模塊
 from cache_layer import cache_manager
 from route_gateway import ai_caller, ai_gateway, audit, DEFAULT_GROQ_MODEL, AIUnavailable
-from async_data_provider import get_async_provider, close_async_provider
+from async_data_provider import get_async_provider, close_async_provider, maintain_macro
+import us_market_calendar
 from task_queue import job_runner
 from websocket_system import ws_manager, msg_handler, initialize_websocket_system, shutdown_websocket_system
 # 原有模塊
@@ -267,6 +268,10 @@ async def lifespan(app: FastAPI):
 
         async_provider = await get_async_provider()
         cleanup.push_async_callback(close_async_provider)
+        if on_render:
+            macro_ready = asyncio.Event()
+            for worker in (maintain_macro(async_provider, macro_ready), us_market_calendar.maintain()):
+                cleanup.push_async_callback(_stop_market_warmup, asyncio.create_task(worker))
         cleanup.push_async_callback(shutdown_websocket_system)
         await initialize_websocket_system(async_provider)
         logger.info("✓ WebSocket 實時推送已啟動")
@@ -277,7 +282,15 @@ async def lifespan(app: FastAPI):
 
         await _schedule_jobs()
         if on_render:
+            # Both loaders share the existing startup budget. A slow exchange
+            # can finish in the background after the service starts accepting traffic.
             await _await_overview(deadline)
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining > 0 and not macro_ready.is_set():
+                try:
+                    await asyncio.wait_for(macro_ready.wait(), remaining)
+                except asyncio.TimeoutError:
+                    logger.info("市場指標仍在背景載入")
             # Share the overview's quote cache without delaying the first request.
             task = asyncio.create_task(_maintain_heatmap())
             cleanup.push_async_callback(_stop_market_warmup, task)
@@ -640,6 +653,7 @@ def health():
                 "usage_percent": cache_stats_data['usage_percent'],
                 "items": cache_stats_data['total_items']
             },
+            "us_market_calendar": us_market_calendar.status(),
             "holder_alerts": holder_alert_monitor.health_summary(),
             "volume_alerts": volume_alert_monitor.status(),
         }

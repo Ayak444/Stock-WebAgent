@@ -4,6 +4,7 @@
 替代原本的同步 requests 調用
 """
 import asyncio
+import logging
 import time
 import aiohttp
 import requests
@@ -22,6 +23,34 @@ _MACRO_TICKERS = {
 }
 _macro_refresh = None
 _macro_ready = None
+
+
+def cached_macro_snapshot():
+    """Return the fresh public quote data only, without triggering network I/O."""
+    board = cache_manager.memory_cache.get("macro_indices")
+    if not board or set(board) != set(_MACRO_TICKERS.values()):
+        return None
+    now = time.time()
+    for symbol, name in _MACRO_TICKERS.items():
+        row = board[name]
+        if (not row.get("available") or row.get("stale") or not row.get("previous_close")
+                or row.get("change") is None or row.get("pct_change") is None
+                or len(row.get("history", ())) < 2 or not row.get("as_of")
+                or is_stale(symbol, datetime.fromisoformat(row["as_of"]).timestamp(), row.get("session"), now)):
+            return None
+    return board
+
+
+async def maintain_macro(provider, ready):
+    """Refresh before the public 45s entry expires, sharing work with /macro."""
+    while True:
+        try:
+            await provider.get_macro_indices(refresh=True)
+            if cached_macro_snapshot():
+                ready.set()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Market board warmup failed: %s", type(exc).__name__)
+        await asyncio.sleep(36)
 
 
 def _publish_macro(cache, responses):
@@ -175,12 +204,12 @@ class AsyncDataProvider:
         end = now.replace(hour=13, minute=30, second=0, microsecond=0)
         return start <= now <= end
     
-    async def get_macro_indices(self) -> Dict[str, Dict]:
+    async def get_macro_indices(self, *, refresh=False) -> Dict[str, Dict]:
         """Share one refresh across requests, including disconnected clients."""
         global _macro_refresh, _macro_ready
         cache = cache_manager.memory_cache
         cached = cache.get("macro_indices")
-        if cached:
+        if cached and not refresh:
             return cached
         # No await between checking and registering the shared event-loop task.
         if _macro_refresh is None or _macro_refresh.done():
@@ -188,7 +217,7 @@ class AsyncDataProvider:
             _macro_refresh = asyncio.create_task(_refresh_macro(self, cache, _macro_ready))
             _macro_refresh.add_done_callback(lambda task: _finish_macro(task, ready))
         recent = cache.get("macro_recent")
-        if recent:
+        if recent and not refresh:
             # The normal TTL expired. Preserve the source time and distinguish
             # the previous snapshot from a successful live refresh.
             result = {}

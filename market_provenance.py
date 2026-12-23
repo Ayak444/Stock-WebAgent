@@ -13,6 +13,8 @@ from datetime import datetime, timezone, timedelta
 
 import requests
 
+from us_market_calendar import is_early_close
+
 TW_TZ = timezone(timedelta(hours=8))
 TPEX_INSTITUTIONAL_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading"
 TWSE_INSTITUTIONAL_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
@@ -77,15 +79,8 @@ MARKETS = {
 }
 
 
-# Published US equity sessions (ET), not extended trading or options.
-# https://www.nyse.com/trade/hours-calendars — extend when the next schedule is published.
-_US_EARLY = frozenset({
-    "2026-11-27", "2026-12-24", "2027-11-26", "2028-07-03", "2028-11-24",
-})
-
-
 def session_close_hhmm(symbol, local):
-    if symbol in ("TSM", "NVDA") and local.date().isoformat() in _US_EARLY:
+    if symbol in ("TSM", "NVDA") and is_early_close(local.date()):
         return 1300
     return MARKETS[symbol][3]
 
