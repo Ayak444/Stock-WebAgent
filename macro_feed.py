@@ -47,7 +47,17 @@ def _nikkei(html):
     def field(name):
         return header.find("span", id=name).get_text(strip=True)
 
-    local = datetime.strptime(field("datedtime"), "%Y.%m.%d(%H:%M)").replace(tzinfo=ZoneInfo("Asia/Tokyo"))
+    label = field("datedtime")
+    # The official header replaces the clock with 大引 at the final close.
+    # 前引 denotes the midday break and must not be treated as a close.
+    if label.endswith("(大引)"):
+        label = label.removesuffix("(大引)") + "(15:30)"
+    try:
+        local = datetime.strptime(label, "%Y.%m.%d(%H:%M)").replace(tzinfo=ZoneInfo("Asia/Tokyo"))
+    except ValueError:
+        return None
+    if local > datetime.now(timezone.utc):
+        return None
     hhmm = local.hour * 100 + local.minute
     if local.weekday() >= 5 or not (900 <= hhmm <= 1130 or 1230 <= hhmm <= 1530):
         return None
