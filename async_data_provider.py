@@ -10,10 +10,84 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List, Tuple
 import json
 from cache_layer import cache_manager
-from macro_feed import fetch_macro
-from market_provenance import unavailable_quote, institutional_provider
+from macro_feed import NIKKEI, fetch_macro
+from market_provenance import is_stale, unavailable_quote, institutional_provider
 
-_macro_refresh = asyncio.Lock()
+_MACRO_TICKERS = {
+    "^TWII": "台灣加權", "^SOX": "費城半導體", "^GSPC": "S&P 500",
+    "TSM": "台積電 ADR", "NVDA": "輝達", "^N225": "日經 225",
+    "^KS11": "韓國綜合", "^VIX": "VIX 恐慌",
+}
+_macro_refresh = None
+_macro_ready = None
+
+
+def _publish_macro(cache, responses):
+    result = {}
+    ttl = 45
+    for (symbol, name), response in zip(_MACRO_TICKERS.items(), responses):
+        row = response if isinstance(response, dict) else unavailable_quote()
+        key = "macro_good:" + symbol
+        old = cache.get(key)
+        if old and (not row.get("available") or old["as_of"] > row["as_of"]
+                    or (not row.get("previous_close") and old["as_of"] == row["as_of"])):
+            row = dict(old, stale=True, fallback=True)
+        elif row.get("previous_close") and not row.get("stale"):
+            cache.set(key, row, ttl_seconds=3600)
+        if row.get("stale") or not row.get("previous_close"):
+            ttl = 15
+        result[name] = row
+    if all(row.get("previous_close") for row in result.values()):
+        cache.set("macro_recent", result, ttl_seconds=180)
+    else:
+        cache.delete("macro_recent")
+    cache.set("macro_indices", result, ttl_seconds=ttl)
+    return result
+
+
+async def _refresh_macro(provider, cache, ready):
+    """Publish the first complete board, then let a slower TWSE improve it."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 0.55
+    fallback = loop.create_future()
+    twse = asyncio.gather(
+        provider._fetch_macro_symbol("^TWII", _MACRO_TICKERS["^TWII"], fallback.set_result),
+        return_exceptions=True,
+    )
+    try:
+        others = await asyncio.gather(*(
+            provider._fetch_macro_symbol(symbol, name)
+            for symbol, name in _MACRO_TICKERS.items() if symbol != "^TWII"
+        ), return_exceptions=True)
+        await asyncio.wait((twse, fallback), return_when=asyncio.FIRST_COMPLETED)
+        if not twse.done():
+            # Fast official replies get priority without charging every request
+            # the entire MIS timeout. This budget starts with the first fetch.
+            await asyncio.wait((twse,), timeout=max(0, deadline - loop.time()))
+        if not twse.done():
+            provisional = dict(fallback.result(), fallback=True, refreshing=True)
+            ready.set_result(_publish_macro(cache, [provisional, *others]))
+        (final,) = await twse
+        result = _publish_macro(cache, [final, *others])
+        if not ready.done():
+            ready.set_result(result)
+    finally:
+        if not twse.done():
+            twse.cancel()
+            await asyncio.gather(twse, return_exceptions=True)
+
+
+def _finish_macro(task, ready):
+    global _macro_refresh, _macro_ready
+    error = None if task.cancelled() else task.exception()
+    if not ready.done():
+        ready.cancel()
+    if task is _macro_refresh:
+        _macro_refresh = _macro_ready = None
+    if error:
+        task.get_loop().call_exception_handler({"message": "Market refresh failed", "exception": error})
+
+
 TW_TZ = timezone(timedelta(hours=8))
 
 HEADERS = {
@@ -46,12 +120,14 @@ class AsyncDataProvider:
         if self.session is None:
             self.session = aiohttp.ClientSession()
     
-    async def _get_json(self, url: str, timeout: int = 10) -> Optional[dict]:
-        """異步 GET 請求 JSON"""
+    async def _get_json(self, url: str, timeout: float = 10):
+        """Fetch JSON, except for the official Nikkei UTF-8 index page."""
         await self._ensure_session()
         try:
             async with self.session.get(url, headers=HEADERS, timeout=timeout) as resp:
                 if resp.status == 200:
+                    if url == NIKKEI:
+                        return await resp.text(encoding='utf-8')
                     return await resp.json()
         except asyncio.TimeoutError:
             print(f"超時：{url}")
@@ -69,45 +145,35 @@ class AsyncDataProvider:
         return start <= now <= end
     
     async def get_macro_indices(self) -> Dict[str, Dict]:
-        """
-        並行獲取多個總體經濟指標
-        返回：{指標名稱: {price, change, pct_change}}
-        """
+        """Share one refresh across requests, including disconnected clients."""
+        global _macro_refresh, _macro_ready
         cache = cache_manager.memory_cache
-        # Providers are short lived, but the cache and refresh lock are shared.
-        async with _macro_refresh:
-            cached = cache.get("macro_indices")
-            if cached:
-                return cached
-            tickers = {
-                "^TWII": "台灣加權", "^SOX": "費城半導體", "^GSPC": "S&P 500",
-                "TSM": "台積電 ADR", "NVDA": "輝達", "^N225": "日經 225",
-                "^KS11": "韓國綜合", "^VIX": "VIX 恐慌",
-            }
-            responses = await asyncio.gather(*(
-                self._fetch_macro_symbol(symbol, name) for symbol, name in tickers.items()
-            ), return_exceptions=True)
+        cached = cache.get("macro_indices")
+        if cached:
+            return cached
+        # No await between checking and registering the shared event-loop task.
+        if _macro_refresh is None or _macro_refresh.done():
+            ready = _macro_ready = asyncio.get_running_loop().create_future()
+            _macro_refresh = asyncio.create_task(_refresh_macro(self, cache, _macro_ready))
+            _macro_refresh.add_done_callback(lambda task: _finish_macro(task, ready))
+        recent = cache.get("macro_recent")
+        if recent:
+            # The normal TTL expired. Preserve the source time and distinguish
+            # the previous snapshot from a successful live refresh.
             result = {}
-            ttl = 45
-            for (symbol, name), response in zip(tickers.items(), responses):
-                row = response if isinstance(response, dict) else unavailable_quote()
-                key = "macro_good:" + symbol
-                old = cache.get(key)
-                if old and (not row.get("available") or old["as_of"] > row["as_of"]
-                            or (not row.get("previous_close") and old["as_of"] == row["as_of"])):
-                    row = dict(old, stale=True, fallback=True)
-                elif row.get("previous_close") and not row.get("stale"):
-                    cache.set(key, row, ttl_seconds=3600)
-                if row.get("stale") or not row.get("previous_close"):
-                    ttl = 15
-                result[name] = row
-            cache.set("macro_indices", result, ttl_seconds=ttl)
+            now = datetime.now(timezone.utc).timestamp()
+            for symbol, name in _MACRO_TICKERS.items():
+                row = recent[name]
+                stamp = datetime.fromisoformat(row["as_of"]).timestamp()
+                stale = row.get("stale") or is_stale(symbol, stamp, row.get("session"), now)
+                result[name] = dict(row, refreshing=True, stale=stale, fallback=row.get("fallback") or stale)
             return result
+        return await asyncio.shield(_macro_ready)
 
-    async def _fetch_macro_symbol(self, symbol: str, name: str) -> Dict:
+    async def _fetch_macro_symbol(self, symbol: str, name: str, on_fallback=None) -> Dict:
         """Keep the full refresh bounded even during DNS/provider outages."""
         try:
-            return await asyncio.wait_for(fetch_macro(self._get_json, symbol), timeout=4.5)
+            return await asyncio.wait_for(fetch_macro(self._get_json, symbol, on_fallback), timeout=4.5)
         except asyncio.TimeoutError:
             return unavailable_quote("deadline")
 
@@ -200,6 +266,9 @@ async def get_async_provider() -> AsyncDataProvider:
 async def close_async_provider():
     """關閉全局異步數據提供者"""
     global _async_provider_session
+    if _macro_refresh is not None:
+        _macro_refresh.cancel()
+        await asyncio.gather(_macro_refresh, return_exceptions=True)
     if _async_provider_session:
         await _async_provider_session.close()
         _async_provider_session = None
