@@ -3,6 +3,7 @@
 import gzip
 import json
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -78,11 +79,12 @@ def _home_shell():
     return html.replace("</body>", "\n".join(scripts) + "\n</body>")
 
 
-@lru_cache(maxsize=2)
-def _home_bytes(snapshot, compressed):
+@lru_cache(maxsize=4)
+def _home_bytes(snapshot, compressed, copied_at=None):
     # Only public data goes into this shared response. Escape the HTML raw-text
     # terminator even though the JSON block is inert and never evaluated as JS.
-    markup = '<script type="application/json" id="initial-macro">' + snapshot.replace("<", r"\u003c") + "</script>"
+    stamp = f' data-copied-at="{copied_at}"' if copied_at else ""
+    markup = f'<script type="application/json"{stamp} id="initial-macro">' + snapshot.replace("<", r"\u003c") + "</script>"
     body = _home_shell().replace("</body>", markup + "\n</body>").encode("utf-8")
     return gzip.compress(body, compresslevel=5, mtime=0) if compressed else body
 
@@ -94,6 +96,25 @@ def _snapshot_json(data):
 def warm_home(data):
     """Build the common gzip variant before the first public request."""
     _home_bytes(_snapshot_json(data), True)
+
+
+def board_copy_response(headers, board):
+    """No session, account or request data is included in the public document."""
+    fields = ("price", "change", "pct_change", "previous_close", "history", "as_of",
+              "source", "session", "available", "fallback", "refreshing", "stale")
+    public = {name: {key: row[key] for key in fields if key in row} for name, row in board.items()}
+    compressed = _accepts_gzip(headers)
+    # Minute precision agrees with the UI and shares compression across visitors.
+    stamp = int(time.time() // 60) * 60
+    body = _home_bytes(_snapshot_json(public), compressed, stamp)
+    return HTMLResponse(body, headers={
+        "Cache-Control": "public, max-age=0",
+        "Vary": "Accept-Encoding, X-Board-Copy, Cookie, Authorization",
+        "X-Board-Copy": "1",
+        "X-Board-Time": str(stamp),
+        "X-Robots-Tag": "noindex",
+        **({"Content-Encoding": "gzip"} if compressed else {}),
+    })
 
 
 def home_response(headers, data):

@@ -32,7 +32,7 @@ html,body { overflow-x:clip }
 <script defer src="/static/backtest.js?v=20261222"></script>
 <script defer src="/static/news.js?v=20261222"></script>
 <script defer src="/static/screener.js?v=20261226"></script>
-<script defer src="/static/insights.js?v=20261229"></script>
+<script defer src="/static/insights.js?v=20261231"></script>
 <script defer src="/static/fundamentals.js?v=20261222"></script>
 <script defer src="/static/chat.js?v=20261222"></script>
 <script defer src="/static/market-tools.js?v=20261227"></script>
@@ -247,6 +247,7 @@ html,body { overflow-x:clip }
         </header>
         <section id="rankings-bar">
           <div class="home-section-heading"><h3 class="home-section-title"><span class="home-section-index" aria-hidden="true">01</span>市場指標</h3><button class="btn-outline" onclick="fetchRankings()">更新指標</button></div>
+          <p id="macro-copy-note" class="read-meta" role="status" hidden></p>
           <div id="rankings-content"><p class="home-empty">正在讀取市場指標…</p></div>
         </section>
         <section id="watch-home" aria-label="自選股摘要" hidden>

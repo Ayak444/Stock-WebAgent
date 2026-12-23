@@ -277,6 +277,32 @@ function renderMarketBoard(container, data) {
 }
 
 let marketBoardVersion = 0;
+let savedMarketBoard = null;
+
+function savePublicMarketBoard() {
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
+    navigator.serviceWorker.ready.then(reg => reg.active?.postMessage('refresh-public-board')).catch(() => {});
+  }
+}
+
+function replaceMarketBoard(container, previous, result) {
+  if (result.status !== 'success' || !result.data) return false;
+  const data = result.data;
+  for (const [name, prior] of Object.entries(previous)) {
+    const row = data[name];
+    const stamp = homeTimestamp(row?.as_of);
+    if (!row?.available || row.stale || !(row.price > 0) || !(row.previous_close > 0) ||
+        homeFinite(row.change) === null || homeFinite(row.pct_change) === null ||
+        !Array.isArray(row.history) || row.history.length < 2 ||
+        stamp === null || stamp < homeTimestamp(prior?.as_of)) return false;
+  }
+  const controls = 'button[data-market], button[data-window]';
+  const index = Array.from(container.querySelectorAll(controls)).indexOf(document.activeElement);
+  renderMarketBoard(container, data);
+  if (index >= 0) container.querySelectorAll(controls)[index]?.focus({preventScroll: true});
+  savePublicMarketBoard();
+  return true;
+}
 
 // One quiet follow-up after the server's bounded refresh. Manual updates,
 // navigation and failed refreshes must leave the user's current view intact.
@@ -286,17 +312,7 @@ function scheduleMarketRefresh(container, previous, version) {
     if (!active()) return;
     try {
       const result = await apiCall('/macro');
-      if (!active() || result.status !== 'success' || !result.data) return;
-      const data = result.data;
-      for (const [name, prior] of Object.entries(previous)) {
-        const row = data[name];
-        const stamp = homeTimestamp(row?.as_of);
-        if (!row?.available || !row.previous_close || stamp === null || stamp < homeTimestamp(prior?.as_of)) return;
-      }
-      const controls = 'button[data-market], button[data-window]';
-      const index = Array.from(container.querySelectorAll(controls)).indexOf(document.activeElement);
-      renderMarketBoard(container, data);
-      if (index >= 0) container.querySelectorAll(controls)[index]?.focus({preventScroll: true});
+      if (active()) replaceMarketBoard(container, previous, result);
     } catch (_) {
       // The current board is still usable if the background request fails.
     }
@@ -312,17 +328,47 @@ function initialMarketData() {
   } catch (_) { return null; }
 }
 
+async function revalidateSavedBoard(container, version) {
+  const note = document.getElementById('macro-copy-note');
+  const label = '裝置快照 · ' + homeDateLabel(savedMarketBoard.time);
+  note.hidden = false;
+  note.textContent = label + ' · 正在核對最新行情…';
+  try {
+    const result = await apiCall('/macro');
+    if (version !== marketBoardVersion) return;
+    if (replaceMarketBoard(container, savedMarketBoard.data, result)) {
+      savedMarketBoard = null;
+      note.hidden = true;
+      if (Object.values(result.data).some(row => row.refreshing)) scheduleMarketRefresh(container, result.data, version);
+    }
+  } catch (_) {
+    // Keep the last known information and indicate that it was not verified.
+  } finally {
+    if (version === marketBoardVersion && savedMarketBoard) {
+      note.textContent = label + ' · 暫時無法確認最新行情，請稍後更新指標。';
+    }
+  }
+}
+
 async function fetchRankings() {
   const container = document.getElementById('rankings-content');
   if (!container || homeMacroLoading) return;
   const version = ++marketBoardVersion;
   homeMacroLoading = true;
-  container.innerHTML = '<p class="home-empty">正在讀取市場指標…</p>';
   try {
+    if (savedMarketBoard) return await revalidateSavedBoard(container, version);
+    container.innerHTML = '<p class="home-empty">正在讀取市場指標…</p>';
     const initial = version === 1 && initialMarketData();
     const result = initial ? {status: 'success', data: initial} : await apiCall('/macro');
     if (!['success', 'partial'].includes(result.status) || !result.data || !Object.keys(result.data).length) { container.textContent = result.message || '市場指標暫時沒有可用資料。'; return; }
     renderMarketBoard(container, result.data);
+    const copiedAt = initial && document.getElementById('initial-macro')?.dataset?.copiedAt;
+    if (copiedAt) {
+      savedMarketBoard = {time: Number(copiedAt), data: initial};
+      window.addEventListener('online', () => { if (savedMarketBoard) fetchRankings(); });
+      return await revalidateSavedBoard(container, version);
+    }
+    if (result.status === 'success') savePublicMarketBoard();
     if (Object.values(result.data).some(row => row?.refreshing)) scheduleMarketRefresh(container, result.data, version);
   } catch (_) { container.textContent = '市場指標暫時無法取得，請稍後更新指標。'; }
   finally { homeMacroLoading = false; }

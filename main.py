@@ -532,6 +532,21 @@ async def service_worker():
                         headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/public-board.html", include_in_schema=False)
+def public_board(request: Request):
+    """The service worker may only request the anonymous, public quote shell."""
+    from static_assets import board_copy_response
+
+    headers = request.headers
+    if (headers.get("x-board-copy") != "1" or "cookie" in headers or "authorization" in headers
+            or request.url.query):
+        return Response(status_code=403, headers={"Cache-Control": "no-store"})
+    board = cached_macro_snapshot()
+    if not board:
+        return Response(status_code=503, headers={"Cache-Control": "no-store"})
+    return board_copy_response(headers, board)
+
+
 @app.get("/")
 @app.head("/")
 def root(request: Request):
