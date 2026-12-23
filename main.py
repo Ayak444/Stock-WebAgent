@@ -23,7 +23,9 @@ from static_assets import StaticAssets
 # 新的核心模塊
 from cache_layer import cache_manager
 from route_gateway import ai_caller, ai_gateway, audit, DEFAULT_GROQ_MODEL, AIUnavailable
-from async_data_provider import get_async_provider, close_async_provider, maintain_macro
+from async_data_provider import (
+    get_async_provider, close_async_provider, maintain_macro, cached_macro_snapshot, complete_macro_board,
+)
 import us_market_calendar
 from task_queue import job_runner
 from websocket_system import ws_manager, msg_handler, initialize_websocket_system, shutdown_websocket_system
@@ -227,6 +229,7 @@ async def run_volume_alert_monitor():
 async def run_volume_alert_startup_catchup():
     return await volume_alert_monitor.run(trigger="startup_catchup")
 
+MACRO_STARTUP_SECONDS = 14.0
 OVERVIEW_STARTUP_SECONDS = 3.0
 HEATMAP_REFRESH_SECONDS = 15 * 60
 
@@ -260,18 +263,24 @@ async def lifespan(app: FastAPI):
     # Release in reverse order, even on partial startup or a failed shutdown.
     async with AsyncExitStack() as cleanup:
         on_render = os.getenv("RENDER") == "true" or bool(os.getenv("RENDER_GIT_COMMIT"))
-        if on_render:
-            deadline = asyncio.get_running_loop().time() + OVERVIEW_STARTUP_SECONDS
-            task = asyncio.create_task(insights_api.overview_cache.maintain())
-            cleanup.push_async_callback(_stop_market_warmup, task)
-            await asyncio.sleep(0)  # Start refresh and snapshot imports alongside app setup.
-
         async_provider = await get_async_provider()
         cleanup.push_async_callback(close_async_provider)
         if on_render:
+            # On a shared CPU, starting the full-market import alongside TLS
+            # and quote parsing can exhaust all the per-feed timeouts.
             macro_ready = asyncio.Event()
-            for worker in (maintain_macro(async_provider, macro_ready), us_market_calendar.maintain()):
+            task = asyncio.create_task(maintain_macro(async_provider, macro_ready))
+            cleanup.push_async_callback(_stop_market_warmup, task)
+            try:
+                await asyncio.wait_for(macro_ready.wait(), MACRO_STARTUP_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("Market board still warming up, serving partial results")
+            from static_assets import warm_home
+            await asyncio.to_thread(warm_home, cached_macro_snapshot())
+            deadline = asyncio.get_running_loop().time() + OVERVIEW_STARTUP_SECONDS
+            for worker in (insights_api.overview_cache.maintain(), us_market_calendar.maintain()):
                 cleanup.push_async_callback(_stop_market_warmup, asyncio.create_task(worker))
+            await asyncio.sleep(0)
         cleanup.push_async_callback(shutdown_websocket_system)
         await initialize_websocket_system(async_provider)
         logger.info("✓ WebSocket 實時推送已啟動")
@@ -282,15 +291,7 @@ async def lifespan(app: FastAPI):
 
         await _schedule_jobs()
         if on_render:
-            # Both loaders share the existing startup budget. A slow exchange
-            # can finish in the background after the service starts accepting traffic.
             await _await_overview(deadline)
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining > 0 and not macro_ready.is_set():
-                try:
-                    await asyncio.wait_for(macro_ready.wait(), remaining)
-                except asyncio.TimeoutError:
-                    logger.info("市場指標仍在背景載入")
             # Share the overview's quote cache without delaying the first request.
             task = asyncio.create_task(_maintain_heatmap())
             cleanup.push_async_callback(_stop_market_warmup, task)
@@ -535,7 +536,6 @@ async def service_worker():
 @app.head("/")
 def root(request: Request):
     if os.path.exists("static/index.html"):
-        from async_data_provider import cached_macro_snapshot
         from static_assets import home_response
 
         return home_response(request.headers, cached_macro_snapshot())
@@ -700,7 +700,9 @@ async def macro_data():
     """
     async_provider = await get_async_provider()
     data = await async_provider.get_macro_indices()
-    return {"status": "success", "data": data}
+    complete = complete_macro_board(data)
+    return {"status": "success" if complete else "partial", "data": data}
+
 
 @app.post("/analyze", dependencies=[Depends(_bind_ai_caller)])
 async def analyze(req: AnalyzeRequest):

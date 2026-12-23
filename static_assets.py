@@ -87,9 +87,18 @@ def _home_bytes(snapshot, compressed):
     return gzip.compress(body, compresslevel=5, mtime=0) if compressed else body
 
 
+def _snapshot_json(data):
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def warm_home(data):
+    """Build the common gzip variant before the first public request."""
+    _home_bytes(_snapshot_json(data), True)
+
+
 def home_response(headers, data):
     compressed = _accepts_gzip(headers)
-    snapshot = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    snapshot = _snapshot_json(data)
     return HTMLResponse(_home_bytes(snapshot, compressed), headers={
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",

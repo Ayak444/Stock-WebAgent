@@ -28,8 +28,12 @@ _macro_ready = None
 def cached_macro_snapshot():
     """Return the fresh public quote data only, without triggering network I/O."""
     board = cache_manager.memory_cache.get("macro_indices")
+    return board if complete_macro_board(board) else None
+
+
+def complete_macro_board(board):
     if not board or set(board) != set(_MACRO_TICKERS.values()):
-        return None
+        return False
     now = time.time()
     for symbol, name in _MACRO_TICKERS.items():
         row = board[name]
@@ -37,20 +41,28 @@ def cached_macro_snapshot():
                 or row.get("change") is None or row.get("pct_change") is None
                 or len(row.get("history", ())) < 2 or not row.get("as_of")
                 or is_stale(symbol, datetime.fromisoformat(row["as_of"]).timestamp(), row.get("session"), now)):
-            return None
-    return board
+            return False
+    return True
 
 
 async def maintain_macro(provider, ready):
-    """Refresh before the public 45s entry expires, sharing work with /macro."""
+    """Bypass the public TTL on retries, but share the flight with HTTP readers."""
+    failures = 0
     while True:
+        complete = False
         try:
             await provider.get_macro_indices(refresh=True)
-            if cached_macro_snapshot():
-                ready.set()
+            complete = cached_macro_snapshot() is not None
         except Exception as exc:
             logging.getLogger(__name__).warning("Market board warmup failed: %s", type(exc).__name__)
-        await asyncio.sleep(36)
+        if complete:
+            ready.set()
+            failures = 0
+            delay = 36  # Refresh before the 45s public TTL.
+        else:
+            failures += 1
+            delay = 0.5 if failures == 1 else 2 if failures == 2 else 10
+        await asyncio.sleep(delay)
 
 
 def _publish_macro(cache, responses):

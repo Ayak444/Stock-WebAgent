@@ -76,7 +76,11 @@ async def maintain():
             days = await asyncio.wait_for(asyncio.to_thread(_download), timeout=12)
             if not days:
                 raise ValueError("Empty NYSE calendar")
-            _snapshot = (_snapshot[0] | days, datetime.now(timezone.utc).isoformat())
+            # Every published year passed full schedule validation. Replace it
+            # atomically, including removals, but retain years outside the window.
+            years = {day.year for day in days}
+            retained = frozenset(day for day in _snapshot[0] if day.year not in years)
+            _snapshot = (retained | days, datetime.now(timezone.utc).isoformat())
             delay = 86400
         except Exception as exc:
             logging.getLogger(__name__).warning("NYSE calendar refresh failed: %s", type(exc).__name__)
