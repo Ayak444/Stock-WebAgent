@@ -2,17 +2,58 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+from bs4 import BeautifulSoup
 
 from market_provenance import (
-    MARKETS, TW_TZ, finite_number, macro_quote, make_quote, market_time, unavailable_quote,
+    MARKETS, TW_TZ, finite_number, macro_quote, make_quote, market_time, session_close_hhmm,
 )
 
+NIKKEI = "https://indexes.nikkei.co.jp/nkave"
 TWSE = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=tse_t00.tw&json=1&delay=0"
 NAVER = {
     "^TWII": (".TWII", "TAI"), "^N225": (".N225", "TYO"), "^KS11": ("KOSPI", "KS"),
     "^GSPC": (".INX", "NYS"), "^SOX": (".SOX", "NSQ"), "^VIX": (".VIX", "WCB"),
     "TSM": ("TSM", "NYS"), "NVDA": ("NVDA.O", "NSQ"),
 }
+
+
+def _us_close(symbol, local):
+    # NAVER can label completed daily records 16:00 even on a half day.
+    early = session_close_hhmm(symbol, local) == 1300
+    if local.weekday() >= 5 or local.minute or not (local.hour == 16 or early and local.hour == 13):
+        return None
+    return local.replace(hour=13 if early else 16, second=0, microsecond=0)
+
+
+def _nikkei(html):
+    """Official Nikkei 225 spot index. Only read its own quote header."""
+    if not isinstance(html, str):
+        return None
+    _, marker, fragment = html.partition('<header class="idx-header">')
+    if not marker:
+        return None
+    header = BeautifulSoup(fragment.split("</header>", 1)[0][:6000], "html.parser")
+    if header.select_one("h1.name").get_text(strip=True) != "日経平均株価":
+        return None
+
+    def field(name):
+        return header.find("span", id=name).get_text(strip=True)
+
+    local = datetime.strptime(field("datedtime"), "%Y.%m.%d(%H:%M)").replace(tzinfo=ZoneInfo("Asia/Tokyo"))
+    hhmm = local.hour * 100 + local.minute
+    if local.weekday() >= 5 or not (900 <= hhmm <= 1130 or 1230 <= hhmm <= 1530):
+        return None
+    price = finite_number(field("current_price"), True)
+    delta = finite_number(field("diff"))
+    percent = finite_number(field("rate").removesuffix("%"))
+    if not price or delta is None or percent is None:
+        return None
+    previous = round(price - delta, 2)
+    if previous <= 0 or abs(delta * 100 / previous - percent) > 0.011:
+        return None
+    return local, price, previous, "close" if hhmm == 1530 else "intraday", "Nikkei 日經指數"
 
 
 def _naver_url(symbol):
@@ -54,8 +95,8 @@ def _naver(data, symbol, rows=None):
             if (not traded.tzinfo or not close or row["stockExchangeType"]["code"] != exchange
                     or row.get("reutersCode", code) != code):
                 return None
-            local = market_time(symbol, traded.timestamp())
-            if local.weekday() >= 5 or (local.hour, local.minute) != (16, 0):
+            local = _us_close(symbol, market_time(symbol, traded.timestamp()))
+            if local is None:
                 return None
             closes.append((local, close))
         (latest, current), (prior, previous) = closes
@@ -73,6 +114,10 @@ def _naver(data, symbol, rows=None):
         return None
     session = {"OPEN": "intraday", "CLOSE": "close"}.get(data["marketStatus"])
     if session:
+        # NAVER may change marketStatus before the delayed quote reaches the close.
+        local = market_time(symbol, dt.timestamp())
+        if session == "close" and local.hour * 100 + local.minute < session_close_hhmm(symbol, local):
+            session = "intraday"
         return dt, price, previous, session, "NAVER Finance"
 
 
@@ -106,6 +151,10 @@ def _history(symbol, rows, day):
                 if symbol != "^KS11":
                     continue
                 dt = dt.replace(hour=15, minute=30, tzinfo=timezone(timedelta(hours=9)))
+            if symbol in ("TSM", "NVDA"):
+                dt = _us_close(symbol, market_time(symbol, dt.timestamp()))
+                if dt is None:
+                    continue
             stamp = int(dt.timestamp())
             date = market_time(symbol, stamp).date()
             price = finite_number(item["closePrice"], True)
@@ -152,10 +201,10 @@ def _merge(symbol, candidate, daily, payload, rows, now):
             prior_day = market_time(symbol, prior).date()
             if prior_day < day and (not points or market_time(symbol, points[-1][0]).date() < prior_day):
                 points.append([int(prior), round(previous, 2)])
-    return make_quote(symbol, price, previous, ts, source, points, session, now, fallback=source != "TWSE 證交所")
+    return make_quote(symbol, price, previous, ts, source, points, session, now, fallback=source not in ("TWSE 證交所", "Nikkei 日經指數"))
 
 
-async def fetch_macro(get_json, symbol):
+async def fetch_macro(get_json, symbol, on_fallback=None):
     async def read(url, timeout=2):
         try:
             return await get_json(url, timeout=timeout)
@@ -199,22 +248,39 @@ async def fetch_macro(get_json, symbol):
         candidates[0] = parse(_naver, candidates[0], symbol, rows)
         return payload, daily, candidates, rows
 
-    # MIS can take longer than the two other requests combined. Give it its
-    # own deadline so a slow exchange never consumes the failover budget.
-    twse = None
     if symbol == "^TWII":
-        official, feeds = await asyncio.gather(read(TWSE, timeout=4.2), market_feeds())
-        twse = parse(_twse, official)
+        # Send a usable snapshot while MIS is still running. The same
+        # refresh continues and may replace that snapshot with a newer tick.
+        request = asyncio.create_task(read(TWSE, timeout=4.2))
+        try:
+            await asyncio.sleep(0)
+            feeds = await market_feeds()
+            if on_fallback and not request.done():
+                alternative = _select(symbol, feeds, None, parse)
+                if alternative.get("previous_close") and len(alternative.get("history", [])) >= 2:
+                    on_fallback(alternative)
+            official = parse(_twse, await request)
+        finally:
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+    elif symbol == "^N225":
+        html, feeds = await asyncio.gather(read(NIKKEI, timeout=1), market_feeds())
+        official = parse(_nikkei, html)
     else:
-        feeds = await market_feeds()
+        feeds, official = await market_feeds(), None
+    return _select(symbol, feeds, official, parse)
+
+
+def _select(symbol, feeds, official, parse):
     payload, daily, candidates, rows = feeds
     now = datetime.now(timezone.utc).timestamp()
     best = daily
-    for candidate in (twse, *candidates):
+    for candidate in (official, *candidates):
         merged = parse(_merge, symbol, candidate, daily, payload, rows, now)
         if merged and merged.get("previous_close") and (
                 not best.get("previous_close") or _stamp(merged) > _stamp(best)
-                or (candidate is twse and twse and _stamp(merged) == _stamp(best))):
+                or (candidate is official and official and _stamp(merged) == _stamp(best))):
             best = merged
     # A newer Yahoo price can win even when its preceding candle is from
     # two sessions ago. Reconcile the baseline independently of quote age.

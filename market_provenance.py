@@ -77,6 +77,19 @@ MARKETS = {
 }
 
 
+# Published US equity sessions (ET), not extended trading or options.
+# https://www.nyse.com/trade/hours-calendars — extend when the next schedule is published.
+_US_EARLY = frozenset({
+    "2026-11-27", "2026-12-24", "2027-11-26", "2028-07-03", "2028-11-24",
+})
+
+
+def session_close_hhmm(symbol, local):
+    if symbol in ("TSM", "NVDA") and local.date().isoformat() in _US_EARLY:
+        return 1300
+    return MARKETS[symbol][3]
+
+
 def market_time(symbol, ts):
     return datetime.fromtimestamp(ts, ZoneInfo(MARKETS[symbol][0]))
 
@@ -163,7 +176,7 @@ def macro_quote(payload, expected_symbol=None):
         if regular and (price is None or abs(regular[0] - price) <= 0.01):
             price, ts = regular
             local = market_time(symbol, ts)
-            session = "close" if local.hour * 100 + local.minute >= MARKETS[symbol][3] else "intraday"
+            session = "close" if local.hour * 100 + local.minute >= session_close_hhmm(symbol, local) else "intraday"
             source = "Yahoo Finance 一般交易時段報價"
         elif price is None:
             return unavailable_quote("invalid_quote")
