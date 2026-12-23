@@ -220,6 +220,7 @@ class MacroIndexTests(unittest.IsolatedAsyncioTestCase):
         for case in self.cases:
             symbol, name, _, _, _, clock, _, price, change, pct = case
             expected = {'available': True, 'price': price, 'change': change, 'pct_change': pct,
+                        'previous_close': round(case[6], 2), 'session': 'close', 'stale': False, 'fallback': False,
                         'reason': None, 'source': 'Yahoo Finance 一般交易時段報價',
                         'as_of': '2026-12-16T' + clock + '+00:00'}
             chart = self.chart(case)

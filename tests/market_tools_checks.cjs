@@ -6,6 +6,13 @@ const {slice} = require('./site_assets.cjs');
 
 const chart = {};
 vm.runInNewContext(slice('function klineSessions(', 'function mountKlineTools('), chart);
+for (const source of ['twse', 'tpex']) {
+  const status = (clock, from_cache = false) => chart.klineSessionStatus('2025-01-02',
+    {route: {source}, from_cache}, Date.parse('2025-01-02T' + clock + ':00+08:00'));
+  assert.match(status('09:30'), /盤中，尚未收盤/);
+  assert.equal(status('13:30'), '');
+  assert.match(status('13:31', true), /待確認/);
+}
 const candles = ['2024-05-29', '2024-05-30', '2024-06-02'].map((day, i) => ({
   time: Date.parse(day + 'T17:00:00Z') / 1000, open: 10 + i, high: 16 + i, low: 9 - i, close: 12 + i
 }));

@@ -1,0 +1,93 @@
+"""Exercise the eight instruments offline with a fixed Monday morning in Taipei."""
+import unittest
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from macro_feed import TWSE, fetch_macro
+from market_provenance import unavailable_quote
+
+
+class MacroFallbackTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        for module in ('market_provenance', 'macro_feed'):
+            clock = self.enterContext(patch(module + '.datetime', wraps=datetime))
+            clock.now.return_value = datetime.fromisoformat('2026-12-21T09:40:00+08:00')
+
+    async def test_eight_independent_fallbacks_over_weekend(self):
+        instruments = {
+            '^GSPC': ('.INX', 'NYS'), '^VIX': ('.VIX', 'WCB'), '^SOX': ('.SOX', 'NSQ'),
+            'TSM': ('TSM', 'NYS'), 'NVDA': ('NVDA.O', 'NSQ'), '^TWII': ('.TWII', 'TAI'),
+            '^KS11': ('KOSPI', 'KS'), '^N225': ('.N225', 'TYO'),
+        }
+        for symbol, (code, exchange) in instruments.items():
+            asia = exchange in ('KS', 'TYO', 'TAI')
+            kind = 'index' if symbol.startswith('^') else 'stock'
+            at = '2026-12-21T09:30:00+08:00' if asia else '2026-12-18T16:00:00-05:00'
+            prior = '2026-12-18T13:30:00+08:00' if asia else '2026-12-17T16:00:00-05:00'
+
+            async def read(url, timeout):
+                if 'naver.com' not in url:
+                    raise TimeoutError()
+                if f'/{kind}/{code}/' not in url or timeout != 2:
+                    return None
+                if url.endswith('/basic'):
+                    return dict(reutersCode=code, stockEndType=kind, stockExchangeType={'code': exchange},
+                                currencyType={'code': 'USD'}, marketStatus='OPEN' if asia else 'CLOSE',
+                                localTradedAt=at, closePrice='1,010', compareToPreviousClosePrice='10',
+                                fluctuationsRatio='1.00')
+                return [{'localTradedAt': prior, 'closePrice': '1,000'}] * 2
+
+            with self.subTest(symbol=symbol):
+                quote = await fetch_macro(read, symbol)
+                self.assertTrue(quote['fallback'])
+                self.assertFalse(quote['stale'])
+                self.assertEqual(quote['source'], 'NAVER Finance')
+                self.assertEqual(quote['session'], 'intraday' if asia else 'close')
+                self.assertEqual([quote[k] for k in ('previous_close', 'price', 'change', 'pct_change')],
+                                 [1000, 1010, 10, 1])
+                self.assertEqual([p[1] for p in quote['history']], [1000, 1010])
+
+    async def test_twse_repairs_missing_friday_with_verified_previous(self):
+        stamps = [int(datetime.fromisoformat(f'2026-12-{d}T09:00:00+08:00').timestamp()) for d in (17, 18, 21)]
+
+        async def read(url, timeout):
+            if url == TWSE:
+                return {'rtcode': '0000', 'msgArray': [dict(ex='tse', c='t00', d='20261221',
+                                                            t='09:39:00', z='990', y='1000')]}
+            chart = {'meta': dict(symbol='^TWII', instrumentType='INDEX', dataGranularity='1d'),
+                     'timestamp': stamps, 'indicators': {'quote': [{'close': [970, None, 991]}]}}
+            return {'chart': {'result': [chart]}}
+
+        row = await fetch_macro(read, '^TWII')
+        self.assertEqual(row['source'], 'TWSE 證交所')
+        self.assertEqual(row['as_of'], '2026-12-21T01:39:00+00:00')
+        self.assertEqual(row['history'][-2], [stamps[1], 1000])
+        self.assertEqual((row['price'], row['change'], row['pct_change']), (990, -10, -1))
+
+    async def test_wrong_instrument_currency_or_ratio_never_fills(self):
+        valid = dict(reutersCode='NVDA.O', stockEndType='stock', stockExchangeType={'code': 'NSQ'},
+                     currencyType={'code': 'USD'}, marketStatus='CLOSE', localTradedAt='2026-12-18T16:00:00-05:00',
+                     closePrice='101', compareToPreviousClosePrice='1', fluctuationsRatio='1')
+        for bad in [dict(reutersCode='TSM'), dict(currencyType={'code': 'JPY'}), dict(fluctuationsRatio='4')]:
+            row = await fetch_macro(AsyncMock(return_value={**valid, **bad}), 'NVDA')
+            self.assertFalse(row['available'])
+            self.assertIsNone(row['change'])
+
+    async def test_newer_cached_twse_survives_delayed_feed_until_recovery(self):
+        from async_data_provider import AsyncDataProvider
+        older = dict(available=True, previous_close=100, price=97, as_of='2026-12-21T01:15:00+00:00',
+                     stale=False, fallback=True, source='NAVER Finance')
+        official = dict(older, price=99, as_of='2026-12-21T01:35:00+00:00', source='TWSE 證交所', fallback=False)
+        recovered = dict(official, price=101, as_of='2026-12-21T01:40:00+00:00')
+        cache = Mock()
+        cache.get.side_effect = lambda key: official if key == 'macro_good:^TWII' else None
+        with patch('async_data_provider.cache_manager', memory_cache=cache):
+            for current in (older, unavailable_quote(), recovered):
+                provider = SimpleNamespace(_fetch_macro_symbol=AsyncMock(return_value=current))
+                board = await AsyncDataProvider.get_macro_indices(provider)
+                row = board['台灣加權']
+                self.assertEqual(len(board), 8)
+                self.assertEqual(row['price'], 101 if current is recovered else 99)
+                self.assertEqual(row['stale'], current is not recovered)
+                cache.set.assert_called_with('macro_indices', board, ttl_seconds=45 if current is recovered else 15)

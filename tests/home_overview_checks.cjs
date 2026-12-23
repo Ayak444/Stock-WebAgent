@@ -43,6 +43,15 @@ const count = (text, pattern) => (text.match(pattern) || []).length;
   assert.match(context.homeDateLabel('2025-01-01T04:00:00Z'), /12:00 台北/);
   assert.equal(context.homeDateLabel('2025-01-01'), '2025-01-01');
   assert.equal(context.homeDateLabel(null), '日期未提供');
+  const delayed = {price: 99, previous_close: 100, change: -1, pct_change: -1, session: 'intraday',
+    stale: true, fallback: true, source: 'NAVER Finance', as_of: '2025-01-02T19:15:00Z'};
+  for (const full of [false, true]) {
+    const html = context.homeIndicatorHtml('S&P 500', delayed, 2, full);
+    assert.match(html, /前收 100\.00/);
+    assert.match(html, /舊資料 · 盤中 · 備援/);
+    assert.match(html, /交易日 2025.01.02.*03:15 台北.*NAVER Finance/);
+    assert.match(html, /quote-change loss/);
+  }
   const missing = context.homeIndicatorHtml('<img src=x>', {price: null, change: 0, pct_change: 0});
   assert.match(missing, /&lt;img src=x&gt;/); assert.match(missing, /行情暫缺/); assert.doesNotMatch(missing, /0\.00|<img/);
   const macro = Object.fromEntries(['台積電 ADR', '輝達 NVDA', '日經 225', '韓國綜合', '台灣加權', '費城半導體', 'S&P 500', 'VIX 恐慌'].map(name => [name, {price: 100, change: 1, pct_change: 1, history: Array.from({length:60}, (_, i) => [1700000000 + i * 86400, 41 + i]), as_of: '2025-01-01', source: 'fixture'}]));
